@@ -2754,6 +2754,70 @@ TEST(the_q_residuals_norm_writes_q_bs_rotated_codes) {
     }
 }
 
+/* A sizing declare with the tower served holds every fixed parameter to the real declare's. The
+ * engine's builder lays a sizing declare over the real buffers and refuses an op whose fixed
+ * parameter changes with the step size (only ranges may follow the probe): the tower's attention
+ * took its max_seqlen from the probe's rows, its blocks failed their HY4_NEED, and the arena lost
+ * its 256- and 1024-token levels -- and with them the expert loan and the prefill stager --
+ * whenever vision was on. */
+TEST(a_sizing_declare_with_the_tower_holds_its_fixed_parameters) {
+    struct Vis : Declared {
+        explicit Vis(int64_t probe_tok) : Declared(bf16_encs) {
+            mk.set("vision_config.num_hidden_layers", "1").set("vision_config.hidden_size", "32")
+                .set("vision_config.intermediate_size", "64").set("vision_config.patch_size", "4")
+                .set("vision_config.num_channels", "3").set("vision_config.spatial_merge_size", "2")
+                .set("vision_config.num_attention_heads", "2")
+                .set("vision_config.max_image_size", "16")
+                .set("vision_config.max_vit_seq_len", "16")
+                .set("vision_config.rms_norm_eps", "1e-05")
+                .set("rope_parameters.sliding_attention.mrope_section", "2 1 1")
+                .set("rope_parameters.deepseek_sparse_attention.mrope_section", "2 1 1");
+            b = RadBuilder();
+            bf16_encs(&b);
+            ctx = build_ctx();
+            ctx.max_enc_patches = 64;
+            if (probe_tok) {
+                ctx.max_tok = probe_tok;
+                ctx.shape_probe = 1;
+            }
+            G3Env g3env;
+            rc = hyv4flash::declare(&b, mk.meta(), &ctx);
+        }
+    };
+    Vis real(0);
+    REQUIRE_EQ(real.rc, RAD_OK);
+    REQUIRE(real.b.encoder.out != 0);
+    REQUIRE(find_op(real.b, "attn_dense") != nullptr);
+    CHECK_EQ(pint(find_op(real.b, "attn_dense"), "max_seqlen"), 64);
+    for (int64_t mt : { (int64_t)16, (int64_t)32 }) {   /* steps under the 64-patch pass */
+        Vis probe(mt);
+        REQUIRE_EQ(probe.rc, RAD_OK);
+        REQUIRE_EQ(probe.b.ops.size(), real.b.ops.size());
+        for (size_t k = 0; k < real.b.ops.size(); ++k) {
+            const RecOp &q = probe.b.ops[k], &f = real.b.ops[k];
+            CHECK_EQ(q.op, f.op);
+            for (const RecParam& x : f.p) {
+                if (x.kind != RAD_P_INT) continue;
+                const RecParam* y = param(&q, x.key.c_str());
+                REQUIRE(y != nullptr);
+                /* The builder's rule (rad_builder.cpp): a fixed parameter equals the real one,
+                 * except a capacity (RAD_PROLE_CAPACITY in the op's schema), which may shrink.
+                 * The fake records no roles, so the trunk's capacities are named here
+                 * (qsa_work_pool_tail is K-24's fused qsa_work and carries its `work`). */
+                const bool capacity = (f.op == "qsa_work" && x.key == "work") ||
+                                      (f.op == "qsa_work_pool_tail" && x.key == "work") ||
+                                      (f.op == "attn_kv_sink" && x.key == "N");
+                const bool ok = capacity ? y->ival <= x.ival : y->ival == x.ival;
+                if (!ok)
+                    fprintf(stderr, "op %zu '%s': '%s' %lld in the sizing declare, %lld real\n", k,
+                            f.op.c_str(), x.key.c_str(), y->ival, x.ival);
+                CHECK(ok);
+            }
+        }
+        CHECK_EQ(pint(find_op(probe.b, "attn_dense"), "max_seqlen"), 64);
+    }
+}
+
 /* A sizing declare (RadBuildCtx::shape_probe) at a smaller step declares the same ops and buffers,
  * every buffer at most as tall and no other extent changed, and leaves the served model alone:
  * the real declare's steps still issue its own handles. The probe says so (shape_probe_ok). */

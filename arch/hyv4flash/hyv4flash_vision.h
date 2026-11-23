@@ -220,8 +220,13 @@ struct Vision {
                                      RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(w, bias));
         };
-        /* The longest segment attention sees: a picture is one segment of one pass. */
-        const int64_t max_seg = P;
+        /* The longest segment attention sees: a picture is one segment of one pass. The real pass
+         * size even in a sizing declare (shape_probe), as rad_block_vit.h: `max_seqlen` is a fixed
+         * parameter, which the builder holds to the real declare's, so only the ranged row counts
+         * may follow the probe's step. Taken from the probe's P, the sizing declare refused the
+         * attention, the arena lost its 256- and 1024-token levels (and with them the expert loan
+         * and the prefill stager) whenever the tower was served. */
+        const int64_t max_seg = ctx->max_enc_patches;
         op_patch = rw(b, gemm(P, width, patch_dim, "none", w_patch, b_patch), {}, { b_x });
         op_pos = rw(b, RAD_OP(b, "grid_embed_sf",
                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
