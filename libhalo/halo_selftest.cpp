@@ -7342,6 +7342,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
             void* wt[2];
             void* stb[2];
             RadLayout lw[2], ls[2];
+            size_t ebytes[2] = { 0, 0 };   /* one expert's stored codes + scales, a class */
             bool good = true;
             for (int q = 0; q < 2 && good; ++q) {
                 const int64_t n = Nc[q], k = Kc[q], cnt = (E + 1 - q) / 2;
@@ -7379,6 +7380,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 }
                 /* every expert its own bytes: one plane a class, an entry a 256-aligned stride */
                 const size_t wb = (wq.size() + 255) / 256 * 256, sb = (wsc.size() + 255) / 256 * 256;
+                ebytes[q] = wq.size() + wsc.size();
                 uint8_t* dw = (uint8_t*)dalloc(wb * (size_t)cnt);
                 uint8_t* dsc = (uint8_t*)dalloc(sb * (size_t)cnt);
                 if (!dw || !dsc) { good = false; break; }
@@ -7450,11 +7452,18 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 dfree_all();
                 return;
             }
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < iters; ++i) (void)r->launch(&aR[(size_t)(i % rot)], (RadStream) nullptr);
-            (void)st_stream_sync(nullptr);
-            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-            std::printf("  moe_gemm_iqr %-24s B=%d  %8.1f us a launch\n", P.what, B, us);
+            /* st_time_us, so --cold applies: Hy4's 32 helper experts at B=4 are ~76 MB of gate_up,
+             * inside the 7900 XTX's 96 MB last-level cache, and a warm loop would time cache hits. */
+            const double us = st_time_us([&](int i) { (void)r->launch(&aR[(size_t)(i % rot)], (RadStream) nullptr); },
+                                         iters, nullptr);
+            /* the weight a launch reads: the used experts' bytes, averaged over the routings */
+            double wread = 0.0;
+            for (int64_t ri = 0; ri < rot; ++ri)
+                for (int64_t e = 0; e < E; ++e)
+                    if (offR[(size_t)ri][(size_t)e + 1] > offR[(size_t)ri][(size_t)e]) wread += (double)ebytes[e & 1];
+            wread /= (double)rot;
+            std::printf("  moe_gemm_iqr %-24s B=%d  %8.1f us a launch  %6.1f MB  %6.1f GB/s of weight%s\n",
+                        P.what, B, us, wread / 1e6, wread / (us * 1e3), g_cold > 0 ? "  (cold, median)" : "");
             dfree_all();
         }
     dfree_all();
@@ -20271,7 +20280,11 @@ static void moe_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E = 512,
             a.scratch_bytes = need;
         }
         const double flop = 2.0 * ((double)rows_c[0] * P.N0 * P.K0 + (double)rows_c[1] * P.N1 * P.K1);
-        const double welems = (double)nec[0] * P.N0 * P.K0 + (double)nec[1] * P.N1 * P.K1;
+        /* Weight bytes are those of the experts the routing gave rows (a --draw routing touches
+         * only its share), not of all E: counting every expert overstated a decode step's read. */
+        int64_t nused[2] = { 0, 0 };
+        for (int64_t e = 0; e < E; ++e) nused[e & 1] += by_e[(size_t)e].empty() ? 0 : 1;
+        const double welems = (double)nused[0] * P.N0 * P.K0 + (double)nused[1] * P.N1 * P.K1;
         std::vector<uint16_t> first((size_t)(Tr * N)), got((size_t)(Tr * N));
         /* Every scale grid over the same bytes: w4a8h's bf16 per (row, 128 of K), w4nl64a8h's two
          * E4M3 per 128 and w4nl32a8h's four (timing only the extra accumulators and fold), and
@@ -34800,9 +34813,11 @@ static void device_phase(const Plugin& pl) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
         if (!g_case) std::printf("  device %d: %s\n", d, p.gcnArchName);
-        if (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0) devs.push_back(d);
+        /* gfx1100 (RX 7900 XTX) is the E-01 expert helper: the smoke cases run on it too. */
+        if (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 || std::strncmp(p.gcnArchName, "gfx1100", 7) == 0)
+            devs.push_back(d);
     }
-    if (devs.empty()) { skip("device phase", "no gfx1151 device"); return; }
+    if (devs.empty()) { skip("device phase", "no gfx1151 or gfx1100 device"); return; }
     st_set_device(devs[0]);
 
     if (!g_case) std::printf("\ndevice smoke tests (device %d)\n", devs[0]);
