@@ -1037,6 +1037,12 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --expert-helpers: cards that are not ranks and serve routed experts beside them
+     * (notes/backlog/design/E-01.md), as PCI addresses ("0000:13:00.0") or device ordinals,
+     * comma-separated; empty for none. Helper h pairs with rank h mod tp. In this version a helper
+     * runs the link's stand-in op only (E-01a: copy-out, the marks, a zero partial the ranks do not
+     * read), so output is unchanged. */
+    std::string expert_helpers;
     bool    prefix_cache = true;
     /* Engine-internal, not a flag: plan a checkpoint stage on the card (KVManager::ckpt_stage).
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and

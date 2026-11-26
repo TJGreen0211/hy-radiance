@@ -1569,6 +1569,15 @@ int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
 }
 
+int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
+                    int64_t out_row_bytes) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_send(layer, parts, n_parts, rows, out_row_bytes)
+             : RAD_E_INVAL;
+}
+int rad_helper_recv(RadCtx* c, int layer) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_recv(layer) : RAD_E_INVAL;
+}
+
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;
 }

@@ -1339,6 +1339,19 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
             return false;
         }
     }
+    if (a.hl.size() != b.hl.size()) {
+        *why = fmt("%zu expert-helper calls against %zu", a.hl.size(), b.hl.size());
+        return false;
+    }
+    for (size_t i = 0; i < a.hl.size(); ++i) {
+        const TapeHelper& x = a.hl[i];
+        const TapeHelper& y = b.hl[i];
+        bool same = x.layer == y.layer && x.n_parts == y.n_parts && x.rows == y.rows && x.out_row == y.out_row;
+        for (int k = 0; same && k < x.n_parts; ++k)
+            same = x.parts[k].buf == y.parts[k].buf && x.parts[k].r0 == y.parts[k].r0 &&
+                   x.parts[k].row_bytes == y.parts[k].row_bytes;
+        if (!same) { *why = fmt("expert-helper call %zu (layer %d) differs", i, x.layer); return false; }
+    }
     for (size_t i = 0; i < a.route.size(); ++i)
         if (a.route[i].first != b.route[i].first ||
             std::memcmp(&a.route[i].second, &b.route[i].second, sizeof(RadRouting)) != 0) {
@@ -1416,6 +1429,18 @@ int Ctx::play_pass(PassTape& t) {
         case kTapeKvStageAfter:
             lane_ = st.lane;
             rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
+            lane_ = l0;
+            break;
+        case kTapeHelperSend: {
+            const TapeHelper& h = t.hl[(size_t)st.a];
+            lane_ = st.lane;
+            rc = helper_ ? helper_send_run(h.layer, h.parts, h.n_parts, h.rows, h.out_row) : RAD_OK;
+            lane_ = l0;
+            break;
+        }
+        case kTapeHelperRecv:
+            lane_ = st.lane;
+            rc = helper_recv(st.a);
             lane_ = l0;
             break;
         }

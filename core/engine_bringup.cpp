@@ -5,6 +5,7 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#include "runtime/helper.h"
 #include "rad_internal.h"
 #include "engine_hostmem.h"
 #include "kld.h"
@@ -39,6 +40,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -5371,6 +5373,9 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
+    /* Expert helpers (E-01): after placement, before any pass is recorded, so recorded passes
+     * carry the link's calls as host steps. */
+    RAD_TRY(open_helpers());
     /* Expert streaming X1 (b): the mover's paced copies go out from the routed layers' marks
      * (Ctx::xp_mark), which recorded passes then carry. Not beside the TP1 prefetch, which rides
      * on the same dispatch. */
@@ -5835,5 +5840,88 @@ int Engine::build_vocab_view() {
 }
 
 #endif /* !RAD_LOADER_INTERNALS_TEST */
+
+}  /* namespace rad */
+
+namespace rad {
+
+/* --expert-helpers: resolve each entry to a card, check it, open its link and attach the link to
+ * its paired rank (E-01 D4: helper h with rank h mod tp). Strict, as E-01 D11 has it for a list: a
+ * card that is missing, a rank, or not gfx11 stops startup and says which. A list may name one card
+ * twice, a test of K = 2's second pairing on a machine with one helper card. */
+int Engine::open_helpers() {
+    if (cfg_.expert_helpers.empty()) return RAD_OK;
+    const int nd = rad_dev_count();
+    std::vector<int> cards;
+    for (size_t at = 0; at <= cfg_.expert_helpers.size();) {
+        size_t end = cfg_.expert_helpers.find(',', at);
+        if (end == std::string::npos) end = cfg_.expert_helpers.size();
+        std::string e = cfg_.expert_helpers.substr(at, end - at);
+        at = end + 1;
+        while (!e.empty() && std::isspace((unsigned char)e.front())) e.erase(e.begin());
+        while (!e.empty() && std::isspace((unsigned char)e.back())) e.pop_back();
+        if (e.empty()) continue;
+        int dev = -1;
+        if (std::strspn(e.c_str(), "0123456789") == e.size()) {
+            dev = std::atoi(e.c_str());
+        } else {
+            std::string want = e;
+            for (char& ch : want) ch = (char)std::tolower((unsigned char)ch);
+            if (want.size() == 7) want = "0000:" + want;   /* "13:00.0" */
+            for (int d = 0; d < nd && dev < 0; ++d) {
+                std::string a = dev_pci_address(d);
+                for (char& ch : a) ch = (char)std::tolower((unsigned char)ch);
+                if (a == want) dev = d;
+            }
+        }
+        if (dev < 0 || dev >= nd) {
+            RAD_ERR("--expert-helpers: no card '%s' (%d device(s) visible)", e.c_str(), nd);
+            return RAD_E_INVAL;
+        }
+        for (const auto& r : ranks_)
+            if (r->device == dev) {
+                RAD_ERR("--expert-helpers: card '%s' (device %d) is rank %d's", e.c_str(), dev, r->index);
+                return RAD_E_INVAL;
+            }
+        RadDeviceProps p{};
+        if (rad_dev_props(dev, &p) < 0 || std::strncmp(p.arch, "gfx11", 5) != 0) {
+            RAD_ERR("--expert-helpers: card '%s' (device %d, %s) is not gfx11; a helper runs libhalo's rows",
+                    e.c_str(), dev, p.arch);
+            return RAD_E_INVAL;
+        }
+        cards.push_back(dev);
+    }
+    if (cards.empty()) return RAD_OK;
+    if ((int)cards.size() > cfg_.tp) {
+        RAD_ERR("--expert-helpers: %zu helpers for %d rank(s); one rank pairs with one helper in this "
+                "version", cards.size(), cfg_.tp);
+        return RAD_E_INVAL;
+    }
+    auto env_on = [](const char* k) {
+        const char* v = std::getenv(k);
+        return v && *v && std::strcmp(v, "0") != 0;
+    };
+    for (size_t h = 0; h < cards.size(); ++h) {
+        Rank& r = *ranks_[h % ranks_.size()];
+        HelperLink::Opts o;
+        o.helper_dev = cards[h];
+        o.rank_dev = r.device;
+        o.rank = r.index;
+        o.index = (int)h;
+        o.check = env_on("RADIANCE_HELPER_CHECK");
+        o.stress = env_on("RADIANCE_HELPER_STRESS");
+        o.probe = env_on("RADIANCE_HELPER_PROBE");
+        o.timing = env_on("RADIANCE_HELPER_TIMING") || o.probe;
+        auto link = std::make_unique<HelperLink>();
+        if (const int rc = link->open(o); rc < 0) {
+            RAD_ERR("--expert-helpers: helper %zu (device %d) could not be brought up", h, cards[h]);
+            return rc;
+        }
+        r.ctx.helper_attach(link.get());
+        helpers_.push_back(std::move(link));
+    }
+    (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
 
 }  /* namespace rad */

@@ -1,0 +1,170 @@
+/* helper.h -- an expert-helper card's link to its paired rank (notes/backlog/design/E-01.md).
+ *
+ * A helper is a card that is not a rank (E-01 D1): it holds routed experts and computes their
+ * slots, while the ranks keep tensor parallelism as it is. This file is the link of card E-01a: the
+ * rank's copy-out into the helper's inbox, the helper's queue, the partial back into the rank's
+ * outbox, and the two marks that order them (E-01 D8). The helper's op is a stand-in: it checks the
+ * inbox, waits as long as a stress run says, and writes a zero partial whose every 16 bytes carry
+ * the handshake number. The rank adds nothing from it, so output is byte-identical; E-01d swaps in
+ * the five real ops and the gather's addend.
+ *
+ * Per routed layer of a pass the paired rank makes one handshake n (a count each side keeps, one up
+ * a handshake; the marks themselves are flags, E-01 D8 option b, since the AQL barrier-value packet
+ * a monotonic counter would need is an extension these queues do not take):
+ *   rank stream:   copy-out (latent codes, scales, ids, weights; a header with n and the row count)
+ *                  into the inbox | store S_in = 0
+ *                  ... the rank's own experts and shared arm ...
+ *                  wait S_out == 0 | store S_out = 1 | (check) read the partial, count every 16 B
+ *                  not stamped n
+ *   helper queue:  wait S_in == 0 | store S_in = 1 | stand-in op: partial into the outbox |
+ *                  store S_out = 0
+ * Both flags start at 1. Each side re-arms the flag it waited on, on its own queue, before it marks
+ * the other: the rank's next S_in = 0 follows its wait on this S_out, which the helper sets only
+ * after re-arming S_in, so a set never meets a flag still set from the handshake before. The waits
+ * are queue-level (rad_stream_wait_value), so neither side depends on which thread issued first: an
+ * event wait binds to the last record issued and would pass on a previous handshake's. Each flag
+ * lives in the memory of the box it publishes (S_in and the inbox in the helper's VRAM, S_out and
+ * the outbox in the rank's), all uncached: writes from one stream into two memories are not ordered
+ * with each other, and a fine-grained VRAM word another card writes never releases a queue wait
+ * (both measured, notes/backlog/measurements/E-01a.md).
+ *
+ * The rank's two calls are tape host steps (Ctx::helper_send / helper_recv), issued afresh at every
+ * play, so n is the current one and a recorded pass never replays an old mark. The helper's queue is
+ * issued by its own thread, which runs a bounded distance ahead of the rank and polls (never blocks
+ * in a host wait: on an idle server that would read as a stalled device to the stuck-exit watch).
+ *
+ * Passes taller than kHelperMaxRows rows skip the link (E-01f is the prefill path), as does any pass
+ * on a rank that is not paired with a helper. */
+#pragma once
+#include "rad_device.h"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rad {
+
+constexpr int     kHelperMaxRows   = 64;
+constexpr int     kHelperParts     = 4;
+constexpr int64_t kHelperInRowMax  = 4096;    /* copy-out bytes a row; Hy4's is 1,712 (E-01 D5) */
+constexpr int64_t kHelperOutRowMax = 8192;    /* partial bytes a row; Hy4's f32 latent is 6,144 */
+constexpr int     kHelperRing      = 8192;    /* timing samples kept */
+
+/* The inbox's first 64 bytes. */
+struct HelperHdr {
+    uint64_t n;
+    uint32_t rows, layer, in_bytes, out_row;
+    uint32_t pad[10];
+};
+static_assert(sizeof(HelperHdr) == 64, "the inbox header is one 64-byte line");
+
+/* One copy-out part: `rows` rows of `row_bytes` (a multiple of 4) from `src`. */
+struct HelperSeg {
+    const void* src;
+    int64_t     row_bytes;
+};
+
+/* Counters, in device memory of the card that counts them. Rank's: [0] wrong 16-byte words read in
+ * partials, [1] handshakes with any, [2] first such n, [3] last, [4] handshakes checked. Helper's:
+ * the same for inbox headers that did not carry the expected n. */
+struct HelperCount {
+    uint32_t bad_words, bad_handshakes, first, last, checked, pad[3];
+};
+
+/* A timing sample, rank clock: the copy-out's start, just before the wait, just after it. */
+struct HelperStamp {
+    uint64_t n, t_send, t_pre, t_post;
+};
+
+class HelperLink {
+public:
+    struct Opts {
+        int  helper_dev = -1;
+        int  rank_dev   = -1;
+        int  rank       = 0;     /* the paired rank (E-01 D4: helper h with rank h mod tp) */
+        int  index      = 0;     /* h */
+        bool check  = false;     /* the rank checks every partial's stamps */
+        bool stress = false;     /* random issue delays on both threads and device delays on the helper */
+        bool probe  = false;     /* the rank waits right after its mark: times the round trip itself */
+        bool timing = false;     /* stamps around the rank's wait */
+    };
+    HelperLink() = default;
+    HelperLink(const HelperLink&) = delete;
+    HelperLink& operator=(const HelperLink&) = delete;
+    ~HelperLink() { close(); }
+
+    /* Allocates the boxes and marks, enables peer access both ways and starts the helper's thread.
+     * Called with any device bound; leaves the rank's bound. */
+    int  open(const Opts& o);
+    /* Stops the thread (releasing a queue parked on a wait) and frees everything. */
+    void close();
+    bool on() const { return open_; }
+    int  rank() const { return o_.rank; }
+    const Opts& opts() const { return o_; }
+
+    /* The rank's thread, on stream `s` of the rank's card. send copies `n_seg` parts of `rows` rows
+     * and marks; recv waits for the partial (and checks it) if a send is outstanding. A pass the
+     * link does not serve (too tall, a part too wide) is no handshake at all: both return RAD_OK. */
+    int  send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row);
+    int  recv(RadStream s, int layer);
+
+    /* Counters and timing percentiles so far, one line. Reads device memory through the helper
+     * thread's stream copies, so it is cheap and may run while passes are in flight. */
+    std::string report();
+    uint64_t handshakes() const { return n_rank_.load(std::memory_order_relaxed); }
+
+private:
+    void helper_main();
+    int  snapshot(HelperCount* rank_c, HelperCount* helper_c, std::vector<HelperStamp>* stamps);
+
+    Opts o_;
+    bool open_ = false;
+    /* helper card (uncached): inbox and S_in */
+    uint8_t*  inbox_ = nullptr;
+    uint64_t* s_in_  = nullptr;   /* [0] the flag, [8] the stop word close() sets (helper's re-arm skips) */
+    /* rank card (uncached): outbox and S_out */
+    uint8_t*  outbox_ = nullptr;
+    uint64_t* s_out_  = nullptr;
+    /* counters and stamps (device memory, each on the card that writes it) */
+    HelperCount* rank_cnt_   = nullptr;
+    HelperCount* helper_cnt_ = nullptr;
+    HelperStamp* stamps_     = nullptr;
+    /* pinned host staging for report() */
+    void* host_stage_ = nullptr;
+
+    /* rank thread only (n_rank_ is read by report() on the helper's thread) */
+    std::atomic<uint64_t> n_rank_{0};
+    bool     pending_ = false;
+    int64_t  pend_rows_ = 0, pend_out_ = 0;
+    uint32_t rng_rank_ = 0x9E3779B9u;
+
+    /* helper thread */
+    std::thread       th_;
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> started_{false};
+    std::atomic<int>  thread_rc_{0};
+    std::atomic<uint64_t> n_helper_{0};   /* handshakes the helper has issued */
+    RadStream         hs_ = nullptr;      /* the helper's queue; report() copies on it too */
+    std::atomic<bool> report_busy_{false};
+    double            khz_rank_ = 0.0;
+};
+
+}  /* namespace rad */
+
+/* helper.hip's launchers (stubs returning -1 in a build without HIP). */
+extern "C" int rad_hl_send_launch(uint8_t* inbox, const rad::HelperSeg* seg, int n_seg, uint32_t rows,
+                                  uint64_t n, uint32_t layer, uint32_t out_row, rad::HelperStamp* stamp,
+                                  void* stream);
+extern "C" int rad_hl_mark_launch(uint64_t* word, uint64_t v, void* stream);
+/* The helper's re-arm of S_in: stores 1 unless the stop word is set, so a closing link's queued
+ * waits all pass. */
+extern "C" int rad_hl_rearm_launch(uint64_t* word, const uint64_t* stop, void* stream);
+extern "C" int rad_hl_standin_launch(const uint8_t* inbox, uint8_t* outbox, uint64_t n, uint64_t delay_ticks,
+                                     rad::HelperCount* cnt, void* stream);
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamp, int which, uint64_t n, void* stream);
+extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, uint64_t n,
+                                   rad::HelperCount* cnt, void* stream);
+extern "C" int rad_hl_init_launch(rad::HelperCount* cnt, void* stream);
+extern "C" int rad_hl_clock_khz(int device);

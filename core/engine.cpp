@@ -3,6 +3,7 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#include "runtime/helper.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
@@ -782,6 +783,14 @@ Engine::Readback::~Readback() {
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
 
+/* Detach every link from its rank, then close it: the close logs the link's counters, releases a
+ * helper queue parked on a wait and joins its thread. The ranks are idle by now. */
+void Engine::close_helpers() {
+    for (auto& r : ranks_) r->ctx.helper_attach(nullptr);
+    for (auto& h : helpers_) if (h) h->close();
+    helpers_.clear();
+}
+
 Engine::~Engine() {
     depth_log_stats("final");
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
@@ -827,6 +836,7 @@ Engine::~Engine() {
         RAD_INFO("device code resident at exit: %s in %d code module(s), each loaded whole",
                  humanb(cb).c_str(), cm);
     }
+    close_helpers();
     /* Drain the transfer streams before the contexts. Ctx::shutdown drains the compute streams
      * and frees the arena, but the mover's stream also copies into the arena (the prefill
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill

@@ -249,6 +249,14 @@ static const Flag g_flags[] = {
     "                                    --checkpoint-policy keeps for a --max-model-len session, plus\n"
     "                                    one, for each of --max-num-seqs, within an eighth of host\n"
     "                                    memory. N fixes the total; 0 keeps none" },
+    { "--expert-helpers",     "LIST",   "cards that are not ranks, linked to the ranks as expert\n"
+    "                                    helpers (PCI addresses or device ordinals; helper h pairs\n"
+    "                                    with rank h mod --tp). This build runs the link's stand-in\n"
+    "                                    only: copy-out, card-to-card marks and a zero partial the\n"
+    "                                    ranks do not read, so output is unchanged (design E-01a).\n"
+    "                                    RADIANCE_HELPER_CHECK, _STRESS, _PROBE and _TIMING=1 turn on\n"
+    "                                    the partial check, random delays, the round-trip probe and\n"
+    "                                    its stamps" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--prefix-resume",      "MODE",   "where a prefix hit resumes: exact (default) only where\n"
     "                                    an idle server's cold prefill of the prompt starts a\n"
@@ -1028,6 +1036,10 @@ int config_parse(int argc, char** argv, Config* c) {
             } else if (!parse_int(a.c_str(), v, 0, INT64_MAX, &c->checkpoint_slots)) {
                 return RAD_E_INVAL;
             }
+        }
+        else if (S("--expert-helpers")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->expert_helpers = v;
         }
         else if (S("--no-prefix-cache"))       c->prefix_cache = false;
         else if (S("--prefix-resume")) {
@@ -1894,6 +1906,8 @@ const ShowRow kShow[] = {
           return c.prefill_span_min < 0 ? std::string("auto") : num(c.prefill_span_min); } },
     { "--checkpoint-slots",   [](const Config& c) {
           return c.checkpoint_slots < 0 ? std::string("auto") : num(c.checkpoint_slots); } },
+    { "--expert-helpers",     [](const Config& c) {
+          return c.expert_helpers.empty() ? std::string("none") : c.expert_helpers; } },
     { "--no-prefix-cache",    [](const Config& c) {
           return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); } },
     { "--prefix-resume",      [](const Config& c) {

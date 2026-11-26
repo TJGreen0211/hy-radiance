@@ -635,6 +635,13 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* No helper cards here: both calls are no-ops, as on a rank paired with none. */
+extern "C" int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
+                               int64_t out_row_bytes) {
+    (void)c; (void)layer; (void)parts; (void)n_parts; (void)rows; (void)out_row_bytes;
+    return RAD_OK;
+}
+extern "C" int rad_helper_recv(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer

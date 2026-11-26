@@ -287,6 +287,12 @@ private:
     /* Expert streaming X1 (a): publish the mover's landed promotions right before a pass is
      * played (RADIANCE_XS_EARLY_PUBLISH, default on). */
     bool xs_early_publish_ = true;
+    /* Expert helpers (--expert-helpers; core/runtime/helper.h): one link per helper card, each
+     * attached to its paired rank's Ctx. Opened at bringup after placement, closed in ~Engine
+     * before the contexts. */
+    std::vector<std::unique_ptr<class HelperLink>> helpers_;
+    int open_helpers();
+    void close_helpers();
 
     RadModelMeta   meta_{};
     LoadedPlugins  plugins_;

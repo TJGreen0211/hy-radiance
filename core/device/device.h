@@ -158,6 +158,26 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* A queue-level wait on a 64-bit word (no kernel spins): the stream stops at this point until
+ * `*addr & mask` compares to `value` as `cond` says (RAD_WAIT_EQ or RAD_WAIT_GE, signed), then
+ * acquires at system scope. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
+ * barrier-AND packet on the word; the barrier-value packet that compares against anything else is
+ * an AQL extension its queues do not take) and refuses the rest with RAD_E_UNSUPPORTED.
+ *
+ * The packet processor polls the word, so it must be memory that the processor reads coherently:
+ * pinned host memory, or uncached VRAM (rad_dev_alloc_uncached) of any card. A fine-grained VRAM
+ * word that another card writes never releases the wait (measured on gfx1201 and gfx1100,
+ * notes/backlog/measurements/E-01a.md). Writes the waiter reads after the wait must land in the same
+ * memory as the word: writes from one stream into two different memories are not ordered with each
+ * other.
+ *
+ * Card-to-card handshakes are built on it (core/runtime/helper.h): a writer stores 0, the waiter's
+ * queue waits for 0 and re-arms the word on its own queue, and neither depends on which thread
+ * issued first (an event wait does). Not inside a tape capture; a caller issues it from a host step
+ * (Ctx::tape_host). RAD_E_UNSUPPORTED on a backend without it. */
+enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1 };
+extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
+                                         int cond);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -421,6 +441,9 @@ struct DeviceBackend {
      * costs the card -- the part of the budget's `already held` a deployment could give back.
      * RAD_E_UNSUPPORTED on a backend that loads no device code. (M-14) */
     int (*code_resident)(int device, int64_t* bytes, int* modules);
+
+    /* ---- see rad_stream_wait_value. Null on a backend without queue-level value waits. */
+    int (*wait_value)(RadStream s, const void* addr, uint64_t value, uint64_t mask, int cond);
 };
 
 

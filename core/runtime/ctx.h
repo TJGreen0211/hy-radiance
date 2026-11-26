@@ -38,6 +38,8 @@ struct RadCtx { };
 
 namespace rad {
 
+class HelperLink;
+
 class Registry;
 struct HookReload;
 struct XpState;
@@ -356,6 +358,15 @@ public:
      * Called with the compute stream at each routed layer's mark, also where the prefetch is off. */
     void set_pace_hook(std::function<int(RadStream)> f) { pace_hook_ = std::move(f); }
     bool xp_on() const { return xp_ != nullptr; }
+
+    /* ---------------------------------------------------- the expert-helper link (helper.h)
+     * Attached at bringup on the rank paired with a helper, before any pass is recorded; null
+     * detaches (before the link closes). The two calls back rad_helper_send / rad_helper_recv: tape
+     * host steps, so every play makes a fresh handshake. No-ops where nothing is attached. */
+    void helper_attach(HelperLink* l) { helper_ = l; }
+    HelperLink* helper() const { return helper_; }
+    int  helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row);
+    int  helper_recv(int layer);
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
      * last credited, so it sees every histogram in order. The readers below take that bank; they
@@ -571,7 +582,14 @@ private:
      * differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+                              kTapeKvStage = 7, kTapeKvStageAfter = 8,
+                              kTapeHelperSend = 9, kTapeHelperRecv = 10 };
+    /* A helper link call (Ctx::helper_send), run again where the pass made it. */
+    struct TapeHelper {
+        int32_t       layer = 0, n_parts = 0;
+        RadHelperPart parts[4] = {};
+        int64_t       rows = 0, out_row = 0;
+    };
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -602,6 +620,7 @@ private:
         std::vector<TapeHost>  host;
         std::vector<std::pair<int, RadRouting>> route;
         std::vector<TapeXp> xp;
+        std::vector<TapeHelper> hl;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
         bool     touch_pending[2] = {};
@@ -750,6 +769,8 @@ private:
     /* The expert prefetch's state (xp_state.h), null while it is off. */
     std::unique_ptr<XpState> xp_;
     std::function<int(RadStream)> pace_hook_;
+    HelperLink* helper_ = nullptr;
+    int  helper_send_run(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row);
     void xp_free(XpState& x);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);

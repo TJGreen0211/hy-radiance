@@ -1968,6 +1968,18 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(gin_q, r0, rows, g.n_embd),
                     brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
+    /* The expert helper's copy-out (rad_helper_send; notes/backlog/design/E-01.md D5): the codes the
+     * routed GEMMs read, their scales, and the routing, here where all four are written. A no-op
+     * on a rank paired with no helper. The partial comes back just before the gather. */
+    {
+        const RadHelperPart hp[4] = {
+            { gin_q, r0, g.n_embd },                            /* int8 or E4M3 codes */
+            { gin_s, r0, (g.n_embd / gin_g) * 4 },              /* f32 scale a group */
+            { w.ids, r0, k * 4 },                               /* i32 */
+            { w.ew, r0, k * (c.sigmoid_router ? 4 : 2) },       /* f32, or bf16 */
+        };
+        (void)rad_helper_send(c_, layer, hp, 4, rows, g.n_embd * 4);
+    }
 
     /* The grouped GEMMs. Each table is the first handle of its run and its length; runs are
      * contiguous (see declare), so `w_gu[q] + i` is expert 2 * i + q, or 4 * i + q at four
@@ -2128,6 +2140,9 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         }
     }
 
+    /* The expert helper's partial (rad_helper_send above): the rank's queue waits for it here,
+     * behind its own experts and the shared arm, which are the window the helper overlaps. */
+    (void)rad_helper_recv(c_, layer);
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
     if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))

@@ -727,6 +727,19 @@ inline hsa_queue_t* queue_of(uint32_t id) {
     return g_queue_id_at[slot].load(std::memory_order_acquire) == id ? q : nullptr;
 }
 
+/* The words rad_stream_wait_value has waited on, as the signal handles its barriers name, so the
+ * stall dump does not read them as signals. Few (one a handshake direction), never removed. */
+std::mutex g_value_words_mu;
+std::vector<uint64_t> g_value_words;
+bool is_value_word(uint64_t h) {
+    std::lock_guard<std::mutex> lk(g_value_words_mu);
+    return std::find(g_value_words.begin(), g_value_words.end(), h) != g_value_words.end();
+}
+void note_value_word(uint64_t h) {
+    std::lock_guard<std::mutex> lk(g_value_words_mu);
+    if (std::find(g_value_words.begin(), g_value_words.end(), h) == g_value_words.end()) g_value_words.push_back(h);
+}
+
 inline Stream* ours(const void* s) {
     if ((uintptr_t)s < 4096) return nullptr;
     const Stream* p = static_cast<const Stream*>(s);
@@ -827,9 +840,16 @@ void dump_queues(const char* where) {
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
                 what = "barrier-and";
-                for (int i = 0; i < 5; ++i)
-                    if (b->dep_signal[i].handle)
+                for (int i = 0; i < 5; ++i) {
+                    if (!b->dep_signal[i].handle) continue;
+                    /* A rad_stream_wait_value word is no signal, and may be VRAM the host does
+                     * not map: named, not read. */
+                    if (is_value_word(b->dep_signal[i].handle))
+                        what += fmt(" waits for word %#" PRIx64 " == 0",
+                                    (uint64_t)b->dep_signal[i].handle + offsetof(amd_signal_t, value));
+                    else
                         what += fmt(" dep[%d]=%" PRId64, i, (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]));
+                }
                 if (b->completion_signal.handle)
                     what += fmt(" done=%" PRId64, (int64_t)hsa_signal_load_relaxed(b->completion_signal));
             } else {
@@ -1508,6 +1528,34 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
     return RAD_OK;
+}
+
+/* rad_stream_wait_value: a barrier-AND packet whose dependency is the word. The packet names a
+ * signal, and the packet processor polls only the signal's value field until it reads 0, so the
+ * handle is the word's address less that field's offset: any 8-byte-aligned word serves, with no
+ * signal object behind it (the gates' value addresses use the same layout). Only "equals 0": the
+ * AMD barrier-value packet, which compares against any value, is an AQL extension this backend's
+ * queues do not take on gfx1100 or gfx1201 (the queue faults with an invalid packet format), so
+ * value waits are built from zero waits and resets (core/runtime/helper.h). Ordered like a
+ * barrier; it acquires at system scope, since the word's writer is another card or the host. */
+int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, int cond) {
+    Stream* s = ours(rs);
+    if (!s || !addr || ((uintptr_t)addr & 7u)) {
+        device_set_error("rad_stream_wait_value: a foreign stream, or a null or unaligned word");
+        return RAD_E_INVAL;
+    }
+    if (cond != RAD_WAIT_EQ || value != 0 || mask != ~0ull) {
+        device_set_error("rad_stream_wait_value: this backend waits only for a whole word to equal 0");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (capturing()) {
+        device_set_error("rad_stream_wait_value: inside a capture; issue it from a host step");
+        return RAD_E_STATE;
+    }
+    hsa_signal_t dep;
+    dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
+    note_value_word(dep.handle);
+    return barrier(s, dep, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE);
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
@@ -5093,6 +5141,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.code_mark = a_code_mark;
         g_aql.code_runs = a_code_runs;
         g_aql.code_resident = a_code_resident;
+        g_aql.wait_value = a_wait_value;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
         g_aql.stream_gate = a_stream_gate;
