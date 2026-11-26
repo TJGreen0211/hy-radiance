@@ -573,6 +573,12 @@ static bool g_moe_tp1 = false;
  * w4nl32a8i8h) instead of moe_gemm_w4a8; --moedown times the down projection alone. */
 static bool g_moe_i8 = false;
 static bool g_moe_down_only = false;
+/* --hy4: drive --perfmoe and --perfmoeiqr at Hy4-flash's whole-expert widths, not the
+ * Qwen3.8-Flash-Next rank slices those modes otherwise use. --draw limits a --perfmoe
+ * routing to the first N experts, the helper's slot share (--perfmoeiqr has its own
+ * `draw` argument). */
+static bool g_hy4 = false;
+static int64_t g_moe_draw = 0;
 /* --dumpdir DIR: cases that support it also write their outputs to DIR (one file a case), so two
  * builds' outputs can be compared byte for byte. */
 static const char* g_dumpdir = nullptr;
@@ -7319,9 +7325,14 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
     struct Proj { const char* what; int64_t n0, n1, k0, k1, parts, run; bool srt; };
     static const Proj kProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
                                   { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kProjHy4[] = {
+        { "gate_up 3072 x 1536", 3072, 3072, 1536, 1536, 2, 128, false },
+        { "down 1536 x 1536",    1536, 1536, 1536, 1536, 1, 256, true },
+    };
+    const Proj* const projs = g_hy4 ? kProjHy4 : kProj;
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
     for (const int B : { 3, 4, 5 })
-        for (const Proj& P : kProj) {
+        for (const Proj& P : *projs) {
             const int64_t Nc[2] = { P.n0, P.n1 }, Kc[2] = { P.k0, P.k1 };
             const int64_t N = std::max(P.n0, P.n1), K = std::max(P.k0, P.k1), nkb = K / 128;
             std::vector<RadParam> lp = { PI("N", Nc[0]), PI("K", Kc[0]), PI("N_odd", Nc[1]),
@@ -20103,6 +20114,14 @@ static void moe_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E = 512,
     std::vector<double> logp((size_t)E);
     for (int64_t e = 0; e < E; ++e)
         logp[(size_t)e] = 0.8 * std::sqrt(-2.0 * std::log(unif())) * std::cos(6.283185307 * unif());
+    if (g_moe_draw > 0) {
+        if (g_moe_draw < top_k || g_moe_draw > E) {
+            std::printf("--draw: %lld outside [%lld, %lld]\n", (long long)g_moe_draw,
+                        (long long)top_k, (long long)E);
+            return;
+        }
+        for (int64_t e = g_moe_draw; e < E; ++e) logp[(size_t)e] = -1e9;
+    }
     std::vector<std::vector<int32_t>> by_e((size_t)E);
     std::vector<std::pair<double, int>> sc((size_t)E);
     for (int64_t t = 0; t < Mtok; ++t) {
@@ -20138,7 +20157,9 @@ static void moe_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E = 512,
                           { "down",    2560, 384, 2560, 256, 1, true } };
     const Proj tp1[2] = { { "gate_up", 1280, 2560, 1280, 2560, 2, false },
                           { "down",    2560, 640, 2560, 640, 1, true } };
-    const Proj* projs = g_moe_tp1 ? tp1 : tp2;
+    const Proj hy4[2] = { { "gate_up", 3072, 1536, 3072, 1536, 2, false },
+                          { "down",    1536, 1536, 1536, 1536, 1, true } };
+    const Proj* projs = g_hy4 ? hy4 : (g_moe_tp1 ? tp1 : tp2);
     /* Form 4, where pinnable, is the decode form at two 128-wide K blocks per pass (the timing
      * kMoeGuFk256Rows is set from). Only gate_up has it (K a multiple of 256 and a format that
      * folds scale groups); elsewhere it runs as form 2. */
@@ -36496,6 +36517,7 @@ static void device_phase(const Plugin& pl) {
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
+        i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 1536, 1536);
         iq8r_numeric(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 64, 2560, 6144, RAD_F16);
@@ -37188,6 +37210,9 @@ static void device_phase(const Plugin& pl) {
             { "decode gate/up", 6, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
             { "prefill down", 6, 16, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
             { "prefill down", 2, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
+            /* Hy4-flash's whole expert, as the helper sees it. */
+            { "HY4 gate/up", 4, 16, 128, 32, 16, 3, 3072, 3072, 1536, 1536, 2, false, 0 },
+            { "HY4 down",    4, 16, 256, 32, 16, 3, 1536, 1536, 1536, 1536, 1, true, 0 },
         };
         for (const MoeIqrShape& sh : kIqr) moe_iqr_case(pl, sh);
     }
@@ -37284,6 +37309,11 @@ static void device_phase(const Plugin& pl) {
                            false, 8, 1, 256);
             moe_w4_gemm_a8(pl, 8, { "small mixed down", 256, 256, 128, 128, 1, 3, true }, 0, false,
                            false, 8, 1);
+            /* The helper's exact table levels (sub 2) at Hy4's top-16, both projections. */
+            moe_w4_gemm_a8(pl, 16, { "HY4 gate/up", 3072, 1536, 3072, 1536, 2, 32 }, 2, false,
+                           false, 16, 1);
+            moe_w4_gemm_a8(pl, 16, { "HY4 down, sorted rows", 1536, 1536, 1536, 1536, 1, 32, true },
+                           2, false, false, 16, 1);
         }
         for (const MoeW4Shape& sh : kShapes8)
             for (const int64_t t : { (int64_t)24, (int64_t)200, (int64_t)600 }) {
@@ -37369,7 +37399,7 @@ static void device_phase(const Plugin& pl) {
     }
     if (sel("swiglu_clamped_bf16")) {
         for (int64_t rows : { 1, 7, 33 })
-            for (int64_t n : { 31, 259, 4096 }) mhc_check(pl, "swiglu_clamped_bf16", rows, n, 0);
+            for (int64_t n : { 31, 259, 1536, 4096 }) mhc_check(pl, "swiglu_clamped_bf16", rows, n, 0);
     }
     if (sel("swiglu_step_bf16")) {
         for (int64_t rows : { 1, 7, 33 })
@@ -38190,6 +38220,10 @@ static void usage(void) {
                 "             an M-token chunk (512 experts, top 10 by default); every form, each\n"
                 "             compared with the first. pooled%% of the experts are read out of\n"
                 "             pinned host memory through a pointer table, as the engine's are.\n"
+                "  --hy4:  with --perfmoe or --perfmoeiqr, use Hy4-flash's whole-expert widths\n"
+                "             (gate/up 3072 x 1536, down 1536 x 1536) instead of Qwen3.8's.\n"
+                "  --draw N:  with --perfmoe, route only to the first N experts; the helper's\n"
+                "             slot share for the 4096-row prefill measurement.\n"
                 "  --perfmoeiqr M [iters] [experts] [top_k] [draw] [routings]:  --perfmoe's IQR\n"
                 "             rows alone (moe_gemm_iqr at Qwen3.8-Flash-Next's shapes).\n"
                 "  --perfmoe16 M [iters] [experts] [top_k] [distinct]:  the bf16 expert GEMM at\n"
@@ -38450,6 +38484,11 @@ int main(int argc, char** argv) {
             g_dumpdir = argv[++i];
         } else if (!std::strcmp(argv[i], "--moetp1")) {
             g_moe_tp1 = true;
+        } else if (!std::strcmp(argv[i], "--hy4")) {
+            g_hy4 = true;
+        } else if (!std::strcmp(argv[i], "--draw")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            g_moe_draw = std::strtoll(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--moei8")) {
             g_moe_i8 = true;
         } else if (!std::strcmp(argv[i], "--moedown")) {

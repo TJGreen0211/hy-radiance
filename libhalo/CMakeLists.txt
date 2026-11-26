@@ -21,10 +21,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx1151$")
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx1100$" "^gfx1151$")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
-    "libhalo: Strix Halo (gfx1151) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libhalo: gfx1100/gfx1151 only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
