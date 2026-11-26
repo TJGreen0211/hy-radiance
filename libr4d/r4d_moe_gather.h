@@ -109,7 +109,9 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                                             uint8_t* __restrict__ q8 = nullptr,
                                             float* __restrict__ s8 = nullptr,
                                             uint32_t q_ld = 0, uint32_t s_ld = 0,
-                                            uint32_t g8 = 128) {
+                                            uint32_t g8 = 128,
+                                            const uint16_t* __restrict__ ad = nullptr,
+                                            uint32_t ad_ld = 0) {
     const uint32_t t = blockIdx.x;
     if (t >= M) return;
     const uint32_t k = TOPK ? TOPK : top_k;
@@ -194,6 +196,22 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                                                      acc[2 * q + 1]);
                 }
             }
+            /* The addend (moe_gather_inv_i8g's optional `addend`): bf16 rows another card wrote, read
+             * at system scope, past any line of them this card's L2 still holds (E-01 D8). */
+            if (ad) {
+                const uint32_t* ap = reinterpret_cast<const uint32_t*>(ad + (size_t)t * ad_ld + c);
+#pragma unroll
+                for (uint32_t q = 0; q < 4; ++q) {
+#ifdef __HIP_MEMORY_SCOPE_SYSTEM
+                    const uint32_t v = __hip_atomic_load(ap + q, __ATOMIC_RELAXED,
+                                                         __HIP_MEMORY_SCOPE_SYSTEM);
+#else   /* the host emulator (tests/r4d_emu) */
+                    const uint32_t v = *(const volatile uint32_t*)(ap + q);
+#endif
+                    acc[2 * q]     += bf16_to_f32((uint16_t)(v & 0xFFFFu));
+                    acc[2 * q + 1] += bf16_to_f32((uint16_t)(v >> 16));
+                }
+            }
             const uint32_t s[4] = { shv.x, shv.y, shv.z, shv.w };
             uint32_t o[4];
 #pragma unroll
@@ -238,10 +256,13 @@ __global__ __launch_bounds__(NTHR) void gather_kernel16_q8(R4D_MG_PARAMS,
                                                           uint8_t* __restrict__ q8,
                                                           float* __restrict__ s8,
                                                           uint32_t q_ld, uint32_t s_ld,
-                                                          uint32_t g8) {
+                                                          uint32_t g8,
+                                                          const uint16_t* __restrict__ ad = nullptr,
+                                                          uint32_t ad_ld = 0) {
     __shared__ int32_t s_i[kGatherSlots];
     __shared__ float   s_w[kGatherSlots];
-    gather_body<NTHR, F32, 16, kGatherCols, true>(R4D_MG_ARGS, s_i, s_w, q8, s8, q_ld, s_ld, g8);
+    gather_body<NTHR, F32, 16, kGatherCols, true>(R4D_MG_ARGS, s_i, s_w, q8, s8, q_ld, s_ld, g8,
+                                                  ad, ad_ld);
 }
 /* The chained form, taken where the gather is the op's one launch (a decode step). */
 template <uint32_t NTHR, bool F32 = false>

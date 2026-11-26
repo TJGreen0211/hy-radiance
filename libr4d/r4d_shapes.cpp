@@ -1941,6 +1941,7 @@ extern "C" int r4d_shape_moe_gather_inv_i8g(const RadParam* p, int n_p, int oper
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, n / g),
         opd(D, M, n),
+        opd((uint32_t)RAD_BF16, M, n),   /* the addend */
     };
     R4D_PICK(l);
 }

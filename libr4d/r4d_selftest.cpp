@@ -24100,6 +24100,68 @@ static void moefuse_gather(const Plugin& pl, int64_t rows, bool slice, int iters
  * wants a form the shape would not pick. No shared arm: this form has none, so the pair runs
  * `moe_gather_inv`'s shared arm with a zero gate (its rows are still read, its sum adds nothing).
  * Timed, the pair and the one launch alone. */
+/* moe_gather_inv_i8g's `addend` (E-01 D2, an expert helper's bf16 partial) at Hy4's latent shape
+ * (n 1536, top 16, f32 weights): a zero addend gives the bytes of no addend (y, codes, scales), and
+ * with every routing weight zero the sum is the addend, so `y` is the addend's bytes. */
+static void gather_addend_check(const Plugin& pl, int64_t rows) {
+    const char* what = "moe_gather_inv_i8g addend";
+    const RadKernelInfo* gq = find(pl, "moe_gather_inv_i8g");
+    if (!gq) { ok(what, false, "the row is absent"); return; }
+    const int64_t ne = 512, k = 16, n = 1536, g8 = 128, slots = rows * k;
+    std::vector<int32_t> inv((size_t)slots);
+    for (int64_t i = 0; i < slots; ++i) inv[(size_t)i] = (i % 5 == 3) ? -1 : (int32_t)((i * 7) % slots);
+    std::vector<uint16_t> ye((size_t)(slots * n)), adr((size_t)(rows * n));
+    for (size_t i = 0; i < ye.size(); ++i)
+        ye[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 11u) % 2001) - 1000) / 1000);
+    for (size_t i = 0; i < adr.size(); ++i)
+        adr[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 77u) % 2001) - 1000) / 400);
+    std::vector<float> ew((size_t)slots);
+    for (size_t i = 0; i < ew.size(); ++i) ew[i] = (float)(st_mix32((uint32_t)i + 3u) % 1000) / 2000;
+    (void)ne;
+    void* d_ye = dalloc(ye.size() * 2);
+    void* d_inv = dalloc(inv.size() * 4);
+    void* d_ew = dalloc(ew.size() * 4);
+    void* d_ew0 = dalloc(ew.size() * 4);
+    void* d_ad = dalloc(adr.size() * 2);
+    void* d_z = dalloc(adr.size() * 2);
+    const size_t sy = (size_t)(rows * n) * 2, sq = (size_t)(rows * n), ss = (size_t)(rows * (n / g8)) * 4;
+    void* o[3][3];
+    for (int f = 0; f < 3; ++f) { o[f][0] = dalloc(sy); o[f][1] = dalloc(sq); o[f][2] = dalloc(ss); }
+    st_memcpy(d_ye, ye.data(), ye.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_inv, inv.data(), inv.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_ew, ew.data(), ew.size() * 4, hipMemcpyHostToDevice);
+    st_memset(d_ew0, 0, ew.size() * 4);
+    st_memcpy(d_ad, adr.data(), adr.size() * 2, hipMemcpyHostToDevice);
+    st_memset(d_z, 0, adr.size() * 2);
+    std::vector<RadParam> p = { PI("M", rows), PI("n", n), PI("top_k", k), PS("dtype", "bf16"),
+                                PI("group", g8) };
+    auto run = [&](int f, void* w, void* add) {
+        std::vector<RadTensor> t = { T(d_ye, RAD_BF16, { slots, n }), T(w, RAD_F32, { rows, k }),
+                                     T(d_inv, RAD_I32, { slots }), T(o[f][1], RAD_I8, { rows, n }),
+                                     T(o[f][2], RAD_F32, { rows, n / g8 }),
+                                     T(o[f][0], RAD_BF16, { rows, n }) };
+        if (add) t.push_back(T(add, RAD_BF16, { rows, n }));
+        RadArgs a{};
+        a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+        return gq->launch(&a, nullptr);
+    };
+    const int r0 = run(0, d_ew, nullptr), r1 = run(1, d_ew, d_z), r2 = run(2, d_ew0, d_ad);
+    const bool ran = r0 == RAD_OK && r1 == RAD_OK && r2 == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    bool zero_same = ran, sum_is_addend = ran;
+    for (int j = 0; j < 3 && ran; ++j) {
+        const size_t b = j == 0 ? sy : j == 1 ? sq : ss;
+        zero_same = zero_same && fetch_bytes(o[0][j], b) == fetch_bytes(o[1][j], b);
+    }
+    if (ran) {
+        const std::vector<uint8_t> y = fetch_bytes(o[2][0], sy);
+        sum_is_addend = std::memcmp(y.data(), adr.data(), sy) == 0;
+    }
+    ok(fmt("%s at M=%lld: a zero addend is no addend", what, (long long)rows).c_str(), zero_same,
+       !ran ? fmt("rc %d / %d / %d", r0, r1, r2) : "");
+    ok(fmt("%s at M=%lld: with zero weights the sum is the addend", what, (long long)rows).c_str(),
+       sum_is_addend);
+}
+
 static void moefuse_gather_q8(const Plugin& pl, int64_t rows, int64_t g8, bool f32w, int pin,
                              int iters) {
     const bool check = iters < 0;
@@ -39185,6 +39247,7 @@ static void device_phase(const Plugin& pl) {
         for (int64_t rows : { 1, 6, 48, 65, 256 })
             for (int64_t g8 : { (int64_t)128, (int64_t)256 })
                 for (bool f32w : { false, true }) moefuse_gather_q8(pl, rows, g8, f32w, 0, -1);
+        for (int64_t rows : { 1, 6, 30, 64 }) gather_addend_check(pl, rows);
         for (int pin : { 2, 3 }) {
             moefuse_gather_q8(pl, 40, 128, false, pin, -1);
             moefuse_gather_q8(pl, 40, 256, true, 3, -1);

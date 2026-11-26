@@ -3533,6 +3533,18 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
         if (q_ld % 8 != 0 || ((uintptr_t)q8->data % 4) != 0 || ((uintptr_t)s8->data % 4) != 0)
             return R4D_NO(RAD_E_STRIDE);
     }
+    /* The addend (moe_gather_inv_i8g's seventh operand): bf16 [M, n] added to every row's sum
+     * before it is stored and quantised -- an expert helper's partial (E-01 D2). The sixteen-slot
+     * quantising kernel only. */
+    const RadTensor* ad = quant ? r4d_opt(a, 6) : nullptr;
+    long long ad_ld = 0;
+    if (ad) {
+        if (ad->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+        long long Ma = 0;
+        ad_ld = r4d_rows_pitch(ad, n, &Ma);
+        if (ad_ld < 0 || ad_ld % 8 != 0 || ((uintptr_t)ad->data % 16) != 0) return R4D_NO(RAD_E_STRIDE);
+        if (Ma < M) return R4D_NO(RAD_E_SHAPE);
+    }
 
     /* The prefill form (gather_wide_kernel, a wave per token, sixteen bytes per lane) past the
      * self-scan bound, where top_k fits kGatherWideSlots and every row is 16-byte aligned. Same
@@ -3553,6 +3565,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
     if (gpin == 2 && !wide_ok) return R4D_NO(RAD_E_UNSUPPORTED);
     if (gpin == 3 && !sixteen) return R4D_NO(RAD_E_UNSUPPORTED);
     if (quant && gpin == 1) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (ad && (gpin == 2 || (gpin == 0 && wide_ok))) return R4D_NO(RAD_E_UNSUPPORTED);
     if ((gpin == 0 && wide_ok) || gpin == 2) {
         constexpr uint32_t NW = 8;
         const unsigned gw = (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
@@ -3595,7 +3608,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given, bool quant
                            sh ? (const uint16_t*)sg->data : nullptr,                             \
                            (uint32_t)sh_ld, (uint32_t)sg_ld, sig,                                \
                            (uint8_t*)q8->data, (float*)s8->data, (uint32_t)q_ld,                 \
-                           (uint32_t)s_ld, (uint32_t)g8)
+                           (uint32_t)s_ld, (uint32_t)g8,                                         \
+                           ad ? (const uint16_t*)ad->data : nullptr, (uint32_t)ad_ld)
         if (ew->dtype == RAD_F32) R4D_MGQ(gather_kernel16_q8<256, true>);
         else                      R4D_MGQ(gather_kernel16_q8<256>);
 #undef R4D_MGQ

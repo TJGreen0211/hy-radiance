@@ -1325,6 +1325,10 @@ static const RadOperandSpec oMoeGatherInvQ8[] = {
     { "q8",       RAD_OPD_OUT, 0 },
     { "q8_scale", RAD_OPD_OUT, 0 },
     { "y",        RAD_OPD_OUT, 0 },
+    /* Optional: bf16 [M, n] added to every row's sum before `y` and the codes are written -- an
+     * expert helper card's partial over the experts this rank dropped (E-01 D2). Read at system
+     * scope: another card writes it. */
+    { "addend",   RAD_OPD_IN,  1 },
 };
 
 /* `vocab_off` and `pairs` are the vocab-parallel form, both absent on a single-rank graph (which

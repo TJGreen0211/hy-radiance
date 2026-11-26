@@ -713,13 +713,13 @@ void gather_quant_cases(std::mt19937& rng, int& cases, int& fails) {
                      ye.data(), ew, inv.inv.data(), y.data(), (uint32_t)M, (uint32_t)n, (uint32_t)k,
                      (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld, nullptr, (uint32_t)T, nullptr,
                      nullptr, 0, 0, 0, q.data(), s.data(), (uint32_t)q_ld, (uint32_t)s_ld,
-                     (uint32_t)g8);
+                     (uint32_t)g8, (const uint16_t*)nullptr, 0u);
         else
             R4D_EMIT(nullptr, (r4d_moegather::gather_kernel16_q8<256, false>), grid, dim3(256), 0,
                      ye.data(), ew, inv.inv.data(), y.data(), (uint32_t)M, (uint32_t)n, (uint32_t)k,
                      (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld, nullptr, (uint32_t)T, nullptr,
                      nullptr, 0, 0, 0, q.data(), s.data(), (uint32_t)q_ld, (uint32_t)s_ld,
-                     (uint32_t)g8);
+                     (uint32_t)g8, (const uint16_t*)nullptr, 0u);
         ++cases;
         if (y != y_ref) {
             size_t first = 0;
