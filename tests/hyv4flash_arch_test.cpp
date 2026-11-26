@@ -1842,6 +1842,65 @@ TEST(the_moe_gather_reads_the_sorts_inverse_table) {
     }
 }
 
+/* An expert helper's band (E-01 D3): on the passes the link serves (rad_helper_mask non-null) the
+ * routing sort -- the fused selection or the separate one -- takes the drop mask as its last
+ * operand, raw, at a word per 32 experts; on a taller pass the same sorts take none. A layer whose
+ * sort cannot take a mask (no inverse table, a CPU engine) fails the step rather than computing
+ * the helper's experts too. */
+TEST(the_routing_sort_takes_the_helpers_drop_mask) {
+    static uint32_t words[16] = {};
+    struct Case {
+        const char* what;
+        std::vector<std::string> undecl;
+        const char* sort;   /* the op that sorts, or null where the step must fail */
+    };
+    const Case cases[] = {
+        { "the fused selection", {}, "router_sigmoid_topk_scatter" },
+        { "the separate sort", { "router_sigmoid_topk_scatter" }, "moe_scatter_inv" },
+        { "no inverse table", { "router_sigmoid_topk_scatter", "moe_scatter_inv", "moe_gather_inv" },
+          nullptr },
+    };
+    for (const Case& c : cases) {
+        fprintf(stderr, "case %s\n", c.what);
+        g_undecl = c.undecl;
+        Declared d(undeclaring_encs);
+        g_undecl.clear();
+        REQUIRE_EQ(d.rc, RAD_OK);
+        fake_helper_mask = words;
+        fake_helper_mask_rows = 8;
+        for (int tall = 0; tall < 2; ++tall) {
+            auto k = tall ? kit(d.b, {}, { 40 }, 0) : kit(d.b, { 1, 1, 1 }, {}, 0);
+            k->b.positions_h = k->pos.data();
+            auto v = run_passes(d.b, hyv4flash::step, { k.get() }, 0, 1);
+            bool failed = false;
+            int sorts = 0, masked = 0;
+            for (const auto& cx : v) {
+                failed = failed || !cx->step_fail.empty();
+                for (const auto& i : cx->issues) {
+                    const RecOp* o = d.b.op_of(i.op);
+                    /* a taller pass may sort apart from the fused selection */
+                    if (!o || !c.sort ||
+                        (o->op != c.sort && o->op != "moe_scatter_inv"))
+                        continue;
+                    ++sorts;
+                    const RadOperand& m = i.opd.back();
+                    if (m.kind == RAD_OPK_RAW && m.raw == words && m.dtype == RAD_U32 && m.rows >= 1)
+                        ++masked;
+                }
+            }
+            if (!c.sort) {
+                CHECK_EQ(failed, !tall);   /* only the pass that would be masked fails */
+                continue;
+            }
+            CHECK(!failed);
+            CHECK(sorts > 0);
+            CHECK_EQ(masked, tall ? 0 : sorts);
+        }
+        fake_helper_mask = nullptr;
+        fake_helper_mask_rows = 64;
+    }
+}
+
 /* Trunk linears a recipe made int8 (rotated or not) or the u5 trellis read int8 codes from their
  * input's bf16 plane; the others stay bf16 GEMMs, and an int8 lm_head is read by logits_gemm at its
  * codes' dtype. Linears of one input and one code form share one quantiser (Lin::feed: q_a with

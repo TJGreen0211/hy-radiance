@@ -1921,6 +1921,16 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    /* The experts an expert helper computes on this pass (rad_helper_mask; E-01 D3): the sort
+     * drops their slots, so no routed GEMM reads them and the gather adds nothing for them. Only
+     * the inverse sort takes the mask; a pass that would sort without it fails rather than also
+     * computing what the helper returns. */
+    const void* hmask = rad_helper_mask(c_, layer, rows);
+    const RadOperand hm = hmask ? praw(hmask, RAD_U32, (ne + 31) / 32) : RAD_NONE;
+    if (hmask && (!scatter_inv || rfused || (!sfused && op_topk_scatter && rows <= topk_scatter_rows))) {
+        (void)rad_step_fail(c_, "expert helper: this layer's routing sort takes no drop mask");
+        return;
+    }
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -1928,7 +1938,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
                     brows(w.eoff, ne + 1), ecnt,
                     sigmoid_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
+                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE, hm);
     } else if (c.sigmoid_router) {
         glm_router.step(c_, r0, rows, r0);
     } else if (rfused)
@@ -1955,7 +1965,7 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         if (scatter_inv)
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
-                        brows(w.inv, rows * k));
+                        brows(w.inv, rows * k), hm);
         else
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);

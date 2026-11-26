@@ -368,6 +368,14 @@ public:
     HelperLink* helper() const { return helper_; }
     int  helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row);
     int  helper_recv(int layer);
+    /* The helpers' band as this rank's drop masks (rad_helper_mask): [n_layer][words] u32 on this
+     * rank's card, set at bringup on every rank, before any pass is recorded; the engine owns the
+     * memory. A pass the link serves (lane 0, at most kHelperMaxRows rows: helper_send's rule)
+     * drops those experts; any other pass keeps them. */
+    void helper_band(const uint32_t* dev, int n_layer, int words) {
+        hband_ = dev; hband_layers_ = n_layer; hband_words_ = words;
+    }
+    const void* helper_mask(int layer, int64_t rows) const;
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
      * last credited, so it sees every histogram in order. The readers below take that bank; they
@@ -763,6 +771,8 @@ private:
     std::unique_ptr<XpState> xp_;
     std::function<int(RadStream)> pace_hook_;
     HelperLink* helper_ = nullptr;
+    const uint32_t* hband_ = nullptr;
+    int             hband_layers_ = 0, hband_words_ = 0;
     void xp_free(XpState& x);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);

@@ -706,7 +706,11 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.tier = Tier::VRAM;
             mu.site = Site::Device;
             mu.reason = "fits in vram";
+            mu.helper = false;
         }
+        /* The helpers' band (E-01 D7): the first pooled trunk experts after the residents, while
+         * the helpers have room. */
+        int64_t band_room = in_.helper_bytes, band_left = in_.helper_max;
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit.clear();
         fall = HostFall{host_spent, p->host_budget, ssd_};
@@ -743,6 +747,20 @@ int Planner::assign_expert_tiered(Plan* p) {
             /* A pooled expert is movable, since heat promotes from the pool. A file-tier one has
              * no pool slot to promote from; the file stager reads it a layer at a time. */
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
+            const int64_t whole =
+                mu.layer >= 0 && (size_t)mu.layer < in_.helper_expert_bytes.size() &&
+                        in_.helper_expert_bytes[(size_t)mu.layer] > 0
+                    ? in_.helper_expert_bytes[(size_t)mu.layer]
+                    : mu.bytes * std::max(1, in_.world_size);
+            if (mu.tier == Tier::HostPinned && mu.expert >= 0 && mu.layer >= 0 &&
+                mu.layer < in_.n_trunk_layers && !mu.draft_head && band_left != 0 &&
+                whole <= band_room) {
+                band_room -= whole;
+                if (band_left > 0) --band_left;
+                mu.helper = true;
+                mu.movable = false;
+                mu.reason = "expert helper's band; pooled copy kept";
+            }
         }
 
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
@@ -1372,6 +1390,15 @@ std::string Plan::report(const Program& prog) const {
         s += fmt("  pinned hot    %12s  %12lld   (--expert-pin-top: resident, heat never demotes them, "
                  "share above %.4g of %lld)\n", "-", (long long)pinned_units, (double)pin_threshold,
                  (long long)profile_units);
+    {
+        int64_t band = 0, band_bytes = 0;
+        for (const MoveUnit& mu : units)
+            if (mu.helper) { ++band; band_bytes += mu.bytes; }
+        if (band)
+            s += fmt("  helper band   %12s  %12lld   (--expert-helpers: a helper computes them on the passes "
+                     "it serves; %s of pooled shards kept here, never promoted)\n", "-",
+                     (long long)band, humanb(band_bytes).c_str());
+    }
     if (ngram_copy_bytes)
         s += fmt("  n-gram copy   %12s  %12s   (--ngram-placement ram, %s, filled at load)\n",
                  "-", humanb(ngram_copy_bytes).c_str(),

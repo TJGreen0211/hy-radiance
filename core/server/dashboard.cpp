@@ -527,6 +527,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["tiers"] = std::move(tiers);
             e["layer_units"]    = s.experts.layer_units;
             e["layer_resident"] = s.experts.layer_resident;
+            if (s.experts.helper_units > 0) {
+                e["helper_units"] = s.experts.helper_units;
+                e["layer_helper"] = s.experts.layer_helper;
+            }
             e["layer_routed"]   = s.experts.layer_routed;
             e["layer_missed"]   = s.experts.layer_missed;
             e["early_published"] = s.experts.early_published;

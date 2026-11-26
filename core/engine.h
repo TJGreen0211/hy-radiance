@@ -293,6 +293,23 @@ private:
     std::vector<std::unique_ptr<class HelperLink>> helpers_;
     int open_helpers();
     void close_helpers();
+    /* The helper cards (--expert-helpers), resolved and checked at plan(), so the planner can size
+     * the band (E-01 D7) before the links open. */
+    std::vector<int> helper_cards_;
+    int64_t helper_room_ = 0, helper_max_ = -1;
+    int resolve_helpers();
+    /* The band's drop masks (rad_helper_mask), one table on each rank's card, [n_layers][words]
+     * u32; built in open_helpers from the plans, which must agree on every rank. */
+    std::vector<void*> helper_masks_;
+    int64_t helper_band_units_ = 0;
+    int build_helper_band();
+    /* The band's whole experts on the helper card, as the container stores them (one contiguous
+     * range an expert: ExpertGroup), and each one's offset in the slab, [n_layers][n_expert], -1
+     * outside the band. E-01d's ops read them. */
+    void* helper_slab_ = nullptr;
+    int64_t helper_slab_bytes_ = 0;
+    std::vector<int64_t> helper_off_;
+    int upload_helper_band(const std::vector<uint32_t>& band, int words);
 
     RadModelMeta   meta_{};
     LoadedPlugins  plugins_;

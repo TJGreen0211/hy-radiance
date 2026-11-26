@@ -1577,6 +1577,9 @@ int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_part
 int rad_helper_recv(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->helper_recv(layer) : RAD_E_INVAL;
 }
+const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_mask(layer, rows) : nullptr;
+}
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
     return c ? static_cast<rad::Ctx*>(c)->weight_ptr(w) : nullptr;

@@ -642,6 +642,14 @@ extern "C" int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts,
     return RAD_OK;
 }
 extern "C" int rad_helper_recv(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* A test that sets `fake_helper_mask` gets it back for every layer of a pass of at most
+ * `fake_helper_mask_rows` rows (the link's rule); null otherwise, as with no helper. */
+inline const void* fake_helper_mask = nullptr;
+inline int64_t     fake_helper_mask_rows = 64;
+extern "C" const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
+    (void)c; (void)layer;
+    return rows <= fake_helper_mask_rows ? fake_helper_mask : nullptr;
+}
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer

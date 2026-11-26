@@ -1071,6 +1071,13 @@ typedef struct RadHelperPart {
 int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
                     int64_t out_row_bytes);
 int rad_helper_recv(RadCtx* c, int layer);
+/* The experts a helper owns at `layer`, as the routed sort's drop mask (moe_scatter_inv's `mask`: a
+ * bit per local expert, u32 words, ceil(n_expert / 32) of them) for a pass of `rows` rows, or null
+ * when this pass keeps every expert. Non-null exactly on the passes the link serves, on every rank
+ * (a rank paired with no helper drops the same experts, D4), so a block that gets a mask must
+ * drop those experts' slots; one that cannot must fail the step rather than compute them too.
+ * The words are on this rank's card and fixed while the engine runs. Additive export. */
+const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

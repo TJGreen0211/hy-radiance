@@ -28,6 +28,14 @@ int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t
     return RAD_OK;
 }
 
+/* The same passes helper_send serves, on every rank: lane 0, 1..kHelperMaxRows rows. */
+const void* Ctx::helper_mask(int layer, int64_t rows) const {
+    if (!hband_ || lane_ != 0 || rows <= 0 || rows > kHelperMaxRows || layer < 0 ||
+        layer >= hband_layers_)
+        return nullptr;
+    return hband_ + (size_t)layer * (size_t)hband_words_;
+}
+
 int Ctx::helper_recv(int layer) {
     if (!helper_ || !helper_->on() || lane_ != 0) return RAD_OK;
     const int rc = helper_->recv(cur_stream(), layer);

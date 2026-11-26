@@ -108,6 +108,11 @@ struct MoveUnit {
      * if they land in the file tier -- so the expert fill pins them in the host pool ahead of
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
+    /* An expert helper card holds this unit's whole expert (notes/backlog/design/E-01.md D7): the
+     * band, ranked right after the static residents. The rank keeps its pooled copy (D12) and
+     * still computes it on the passes the helper does not serve, but never promotes it: it is not
+     * movable, so neither heat nor the lent slots' fill takes it into VRAM. */
+    bool    helper = false;
 };
 
 /* The strongest access class in a group, "read most surely", decides the group's: a group with
@@ -294,6 +299,15 @@ struct PlannerInput {
     /* No card is visible and the device backend is host memory (device_is_host()), so a host
      * kernel can read the weights pool as well as the mapping. See mapped_unit(). */
     bool                  host_backend = false;
+    /* The expert helpers' room for whole experts, and at most how many (-1: no cap). The band is
+     * the first pooled trunk experts in rank order, each charged world_size x its shard's bytes
+     * (a helper holds both ranks' shards, D2). 0 is no helper. */
+    int64_t               helper_bytes = 0;
+    int64_t               helper_max = -1;
+    int32_t               n_trunk_layers = 0;
+    /* A whole expert's bytes on a helper by layer, as the container stores it (the band's charge);
+     * a layer missing here is charged world_size x its shard. */
+    std::vector<int64_t>  helper_expert_bytes;
 };
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel
