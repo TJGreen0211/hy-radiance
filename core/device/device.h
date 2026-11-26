@@ -173,8 +173,8 @@ extern "C" int64_t rad_xp_behind(int device);
  *
  * Card-to-card handshakes are built on it (core/runtime/helper.h): a writer stores 0, the waiter's
  * queue waits for 0 and re-arms the word on its own queue, and neither depends on which thread
- * issued first (an event wait does). Not inside a tape capture; a caller issues it from a host step
- * (Ctx::tape_host). RAD_E_UNSUPPORTED on a backend without it. */
+ * issued first (an event wait does). A tape capture records it and a play issues it again, as it
+ * does an event wait. RAD_E_UNSUPPORTED on a backend without it. */
 enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1 };
 extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
                                          int cond);

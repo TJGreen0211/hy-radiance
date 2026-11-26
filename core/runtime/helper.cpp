@@ -12,15 +12,15 @@
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 /* A build without HIP has no helper cards: the engine refuses `expert-helpers` there before any of
  * these could run. */
-extern "C" int rad_hl_send_launch(uint8_t*, const rad::HelperSeg*, int, uint32_t, uint64_t, uint32_t, uint32_t,
-                                  rad::HelperStamp*, void*) { return -1; }
+extern "C" int rad_hl_send_launch(uint8_t*, uint64_t*, uint64_t*, const rad::HelperSeg*, int, uint32_t, uint64_t*,
+                                  uint32_t, uint32_t, rad::HelperStamp*, void*) { return -1; }
 extern "C" int rad_hl_mark_launch(uint64_t*, uint64_t, void*) { return -1; }
 extern "C" int rad_hl_rearm_launch(uint64_t*, const uint64_t*, void*) { return -1; }
 extern "C" int rad_hl_standin_launch(const uint8_t*, uint8_t*, uint64_t, uint64_t, rad::HelperCount*, void*) {
     return -1;
 }
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp*, int, uint64_t, void*) { return -1; }
-extern "C" int rad_hl_check_launch(const uint8_t*, uint32_t, uint32_t, uint64_t, rad::HelperCount*, void*) {
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp*, int, const uint64_t*, void*) { return -1; }
+extern "C" int rad_hl_check_launch(const uint8_t*, uint32_t, uint32_t, const uint64_t*, rad::HelperCount*, void*) {
     return -1;
 }
 extern "C" int rad_hl_init_launch(rad::HelperCount*, void*) { return -1; }
@@ -34,7 +34,7 @@ namespace {
 constexpr int64_t kInboxBytes  = (int64_t)sizeof(HelperHdr) + kHelperMaxRows * kHelperInRowMax;
 constexpr int64_t kOutboxBytes = kHelperMaxRows * kHelperOutRowMax;
 constexpr int64_t kStampBytes  = (int64_t)sizeof(HelperStamp) * kHelperRing;
-constexpr int64_t kStageBytes  = 2 * (int64_t)sizeof(HelperCount) + kStampBytes + 64;
+constexpr int64_t kStageBytes  = 2 * (int64_t)sizeof(HelperCount) + 64 + kStampBytes;
 /* Handshakes the helper's thread issues at a time, and how many such groups it keeps queued ahead
  * of the rank. A routed decode step makes one handshake a routed layer (41 on Hy4), so three
  * groups of 32 cover more than two steps. A stress run keeps the helper barely ahead, so its random
@@ -96,8 +96,9 @@ int HelperLink::open(const Opts& o) {
     s_out_ = (uint64_t*)rad_dev_alloc_uncached(256);
     rank_cnt_ = (HelperCount*)rad_dev_alloc(sizeof(HelperCount), RAD_MEM_DEVICE);
     stamps_ = (HelperStamp*)rad_dev_alloc(kStampBytes, RAD_MEM_DEVICE);
+    ctr_ = (uint64_t*)rad_dev_alloc(256, RAD_MEM_DEVICE);
     host_stage_ = rad_dev_alloc(kStageBytes, RAD_MEM_HOST_PINNED);
-    if (!outbox_ || !s_out_ || !rank_cnt_ || !stamps_ || !host_stage_)
+    if (!outbox_ || !s_out_ || !rank_cnt_ || !stamps_ || !ctr_ || !host_stage_)
         return fail("no rank-card memory for the outbox and its mark");
     {
         RadStream t = nullptr;
@@ -106,6 +107,7 @@ int HelperLink::open(const Opts& o) {
         if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 1, t);
         if (rc >= 0) rc = rad_memset_async(outbox_, 0, kOutboxBytes, t);
         if (rc >= 0) rc = rad_memset_async(stamps_, 0, kStampBytes, t);
+        if (rc >= 0) rc = rad_memset_async(ctr_, 0, 256, t);
         if (rc >= 0) rc = rad_hl_init_launch(rank_cnt_, t);
         if (rc >= 0) rc = rad_stream_sync(t);
         rad_stream_destroy(t);
@@ -167,8 +169,8 @@ void HelperLink::helper_main() {
         if (rc >= 0) rc = rad_event_record(ev[head % ev.size()], hs_);
         ++head;
         n_helper_.store(n, std::memory_order_release);
-        if (n_rank_.load(std::memory_order_relaxed) >= next_report && rc >= 0) {
-            next_report = n_rank_.load(std::memory_order_relaxed) + kReportEvery;
+        if (n >= next_report && rc >= 0) {
+            next_report = n + kReportEvery;
             RAD_INFO("%s", report().c_str());
         }
     }
@@ -191,9 +193,8 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
         if ((rng_rank_ >> 8) % 64u == 0) nap_us((int64_t)((rng_rank_ >> 16) % 300u));
     }
     const uint64_t n = n_rank_.fetch_add(1, std::memory_order_relaxed) + 1;
-    HelperStamp* st = o_.timing ? &stamps_[n % (uint64_t)kHelperRing] : nullptr;
-    if (rad_hl_send_launch(inbox_, seg, n_seg, (uint32_t)rows, n, (uint32_t)layer, (uint32_t)out_row, st, s) < 0 ||
-        rad_hl_mark_launch(s_in_, 0, s) < 0) {
+    if (rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
+                           o_.timing ? stamps_ : nullptr, s) < 0) {
         RAD_ERR("expert helper %d: the copy-out of handshake %llu could not be issued", o_.index,
                 (unsigned long long)n);
         return RAD_E_DEVICE;
@@ -208,21 +209,19 @@ int HelperLink::recv(RadStream s, int layer) {
     (void)layer;
     if (!open_ || !pending_) return RAD_OK;
     pending_ = false;
-    const uint64_t n = n_rank_.load(std::memory_order_relaxed);
-    HelperStamp* st = o_.timing ? &stamps_[n % (uint64_t)kHelperRing] : nullptr;
-    if (st && rad_hl_stamp_launch(st, 1, n, s) < 0) return RAD_E_DEVICE;
+    if (o_.timing && rad_hl_stamp_launch(stamps_, 1, ctr_, s) < 0) return RAD_E_DEVICE;
     RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ));
-    if (st && rad_hl_stamp_launch(st, 2, n, s) < 0) return RAD_E_DEVICE;
-    if (rad_hl_mark_launch(s_out_, 1, s) < 0) return RAD_E_DEVICE;   /* re-armed before the next send */
+    if (o_.timing && rad_hl_stamp_launch(stamps_, 2, ctr_, s) < 0) return RAD_E_DEVICE;
+    /* S_out is re-armed by the next copy-out, ahead of its S_in mark (hl_send). */
     if (o_.check &&
-        rad_hl_check_launch(outbox_, (uint32_t)pend_rows_, (uint32_t)pend_out_, n, rank_cnt_, s) < 0)
+        rad_hl_check_launch(outbox_, (uint32_t)pend_rows_, (uint32_t)pend_out_, ctr_, rank_cnt_, s) < 0)
         return RAD_E_DEVICE;
     return RAD_OK;
 }
 
 /* Copies the counters and stamps into pinned host memory on a stream of the helper card made for
  * the call (the copies read the rank card's memory across the link), and waits for them. */
-int HelperLink::snapshot(HelperCount* rc_out, HelperCount* hc_out, std::vector<HelperStamp>* stamps) {
+int HelperLink::snapshot(HelperCount* rc_out, HelperCount* hc_out, uint64_t* card_n, std::vector<HelperStamp>* stamps) {
     bool busy = false;
     if (!report_busy_.compare_exchange_strong(busy, true)) return RAD_E_STATE;
     uint8_t* stage = static_cast<uint8_t*>(host_stage_);
@@ -231,15 +230,17 @@ int HelperLink::snapshot(HelperCount* rc_out, HelperCount* hc_out, std::vector<H
     if (rc >= 0) rc = rad_stream_create(&t, 0);
     if (rc >= 0) rc = rad_memcpy_async(stage, rank_cnt_, sizeof(HelperCount), t);
     if (rc >= 0) rc = rad_memcpy_async(stage + sizeof(HelperCount), helper_cnt_, sizeof(HelperCount), t);
-    if (rc >= 0 && stamps) rc = rad_memcpy_async(stage + 2 * sizeof(HelperCount), stamps_, kStampBytes, t);
+    if (rc >= 0) rc = rad_memcpy_async(stage + 2 * sizeof(HelperCount), ctr_, 8, t);
+    if (rc >= 0 && stamps) rc = rad_memcpy_async(stage + 2 * sizeof(HelperCount) + 64, stamps_, kStampBytes, t);
     if (rc >= 0) rc = rad_stream_sync(t);
     if (t) rad_stream_destroy(t);
     if (rc >= 0) {
         std::memcpy(rc_out, stage, sizeof(HelperCount));
         std::memcpy(hc_out, stage + sizeof(HelperCount), sizeof(HelperCount));
+        std::memcpy(card_n, stage + 2 * sizeof(HelperCount), 8);
         if (stamps) {
             stamps->resize((size_t)kHelperRing);
-            std::memcpy(stamps->data(), stage + 2 * sizeof(HelperCount), (size_t)kStampBytes);
+            std::memcpy(stamps->data(), stage + 2 * sizeof(HelperCount) + 64, (size_t)kStampBytes);
         }
     }
     report_busy_.store(false);
@@ -249,13 +250,15 @@ int HelperLink::snapshot(HelperCount* rc_out, HelperCount* hc_out, std::vector<H
 std::string HelperLink::report() {
     if (!open_) return "expert helper: off";
     HelperCount rc{}, hc{};
+    uint64_t card_n = 0;
     std::vector<HelperStamp> st;
-    if (snapshot(&rc, &hc, o_.timing ? &st : nullptr) < 0)
+    if (snapshot(&rc, &hc, &card_n, o_.timing ? &st : nullptr) < 0)
         return fmt("expert helper %d: counters unreadable: %s", o_.index, rad_dev_last_error());
-    std::string s = fmt("expert helper %d: %llu handshakes from rank %d, %llu issued on the helper; "
+    std::string s = fmt("expert helper %d: %llu handshakes from rank %d (%llu issued by its thread, the rest "
+                        "played from recorded passes), %llu issued on the helper; "
                         "partials checked %u, wrong 16 B words %u in %u (handshakes %u..%u); helper "
                         "headers seen %u, wrong %u (handshakes %u..%u)",
-                        o_.index, (unsigned long long)n_rank_.load(), o_.rank,
+                        o_.index, (unsigned long long)card_n, o_.rank, (unsigned long long)n_rank_.load(),
                         (unsigned long long)n_helper_.load(), rc.checked, rc.bad_words, rc.bad_handshakes,
                         rc.bad_handshakes ? rc.first : 0u, rc.last, hc.checked, hc.bad_handshakes,
                         hc.bad_handshakes ? hc.first : 0u, hc.last);
@@ -314,12 +317,14 @@ void HelperLink::close() {
         if (s_out_) rad_dev_free_uncached(s_out_);
         if (rank_cnt_) rad_dev_free(rank_cnt_, RAD_MEM_DEVICE);
         if (stamps_) rad_dev_free(stamps_, RAD_MEM_DEVICE);
+        if (ctr_) rad_dev_free(ctr_, RAD_MEM_DEVICE);
         if (host_stage_) rad_dev_free(host_stage_, RAD_MEM_HOST_PINNED);
     }
     inbox_ = outbox_ = nullptr;
     s_in_ = s_out_ = nullptr;
     helper_cnt_ = rank_cnt_ = nullptr;
     stamps_ = nullptr;
+    ctr_ = nullptr;
     host_stage_ = nullptr;
     open_ = false;
 }

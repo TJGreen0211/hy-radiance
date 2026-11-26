@@ -1279,11 +1279,12 @@ inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
  * 60-byte copy into the queue and a header store.
  *
  * Recorded: what this thread submits while a capture is open -- dispatches (kernels and the
- * backend's own copies and fills) and event records and waits. Events are kept by event and
+ * backend's own copies and fills), event records and waits, and value waits
+ * (rad_stream_wait_value, replayed as issued: the word is fixed). Events are kept by event and
  * replayed through the ordinary calls, because each record takes a fresh signal (see "events").
  * A pageable copy stages through the host and waits, which a tape cannot reproduce, so it makes
  * the tape unusable. Other threads' submissions are not recorded. */
-enum : uint8_t { kTapeDispatch = 0, kTapeRecord = 1, kTapeWait = 2 };
+enum : uint8_t { kTapeDispatch = 0, kTapeRecord = 1, kTapeWait = 2, kTapeValueWait = 3 };
 
 struct TapeRec {
     uint8_t  kind = kTapeDispatch;
@@ -1291,7 +1292,7 @@ struct TapeRec {
     uint32_t karg_off = 0;              /* a dispatch's argument block, in the tape's */
     uint32_t karg_len = 0;
     Stream*  s = nullptr;
-    void*    ev = nullptr;              /* a record's or a wait's event */
+    void*    ev = nullptr;              /* a record's or a wait's event; a value wait's word */
     hsa_kernel_dispatch_packet_t pkt{}; /* a dispatch's packet, all but the header word */
     /* Play without the barrier bit, so the packet processor may launch it while earlier packets
      * on the queue still run. Set only where the dispatch touches nothing those packets write
@@ -1548,9 +1549,14 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
         device_set_error("rad_stream_wait_value: this backend waits only for a whole word to equal 0");
         return RAD_E_UNSUPPORTED;
     }
+    /* Recorded like an event wait, and issued now as well; a play issues it again (the word is
+     * the same, so the packet is the same). */
     if (capturing()) {
-        device_set_error("rad_stream_wait_value: inside a capture; issue it from a host step");
-        return RAD_E_STATE;
+        TapeRec r;
+        r.kind = kTapeValueWait;
+        r.s = s;
+        r.ev = const_cast<void*>(addr);
+        t_tape->rec.push_back(r);
     }
     hsa_signal_t dep;
     dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
@@ -2908,7 +2914,8 @@ int a_tape_play(RadTape rt, int from, int to) {
          * behind packets this run has written but not announced. */
         run.end();
         rc = r.kind == kTapeRecord ? a_event_record(r.ev, (RadStream)r.s)
-                                   : a_event_wait((RadStream)r.s, r.ev);
+             : r.kind == kTapeWait ? a_event_wait((RadStream)r.s, r.ev)
+                                   : a_wait_value((RadStream)r.s, r.ev, 0, ~0ull, RAD_WAIT_EQ);
     }
     run.end();
     stamp.end();

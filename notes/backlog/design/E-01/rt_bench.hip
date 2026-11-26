@@ -49,6 +49,17 @@ __device__ void note_bad(uint32_t* err, uint32_t bad, uint32_t step) {
     atomicMax(&err[3], step);
 }
 
+/* --keep: one workgroup that mostly sleeps, keeping a card out of its idle state */
+__global__ void k_keep(unsigned long long ticks, volatile uint32_t* touch) {
+    const unsigned long long t0 = (unsigned long long)wall_clock64();
+    uint32_t acc = 0;
+    while ((unsigned long long)wall_clock64() - t0 < ticks) {
+        if (touch) acc += touch[0];   /* a link read: keeps the card's link out of its idle state */
+        __builtin_amdgcn_s_sleep(127);
+    }
+    if (touch && acc == 0xdeadbeefu) touch[1] = acc;
+}
+
 __global__ void k_stamp(unsigned long long* t, int i) { t[i] = (unsigned long long)wall_clock64(); }
 
 __global__ void k_mark(uint32_t* f, uint32_t v) {
@@ -97,6 +108,9 @@ struct Opt {
     int rows = 30, iters = 20000, warm = 1000;
     std::string proto = "mono", mark = "write", flags = "vram", inbox = "vram", outbox = "host";
     bool stress = false, load = false;
+    int gap_us = 0;
+    std::string keep;   /* --keep helper|rank[-link]: a sleeping workgroup keeps that card awake; -link
+                           also reads host memory each loop, keeping its link busy */     /* --gap-us: the rank's thread pauses this long before each step, so both cards idle */
     int rank_dev = -1, helper_dev = -1;
     unsigned seed = 1;
 };
@@ -135,6 +149,8 @@ int main(int argc, char** argv) {
         else if (a == "--outbox") o.outbox = nx();
         else if (a == "--stress") o.stress = true;
         else if (a == "--load") o.load = true;
+        else if (a == "--gap-us") o.gap_us = std::stoi(nx());
+        else if (a == "--keep") o.keep = nx();
         else if (a == "--rank") o.rank_dev = std::stoi(nx());
         else if (a == "--helper") o.helper_dev = std::stoi(nx());
         else if (a == "--seed") o.seed = (unsigned)std::stoul(nx());
@@ -214,6 +230,24 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
 
+    std::thread keeper;
+    if (!o.keep.empty()) {
+        const int kd = o.keep.rfind("rank", 0) == 0 ? o.rank_dev : o.helper_dev;
+        const bool klink = o.keep.find("-link") != std::string::npos;
+        int kclk = 0;
+        CK(hipDeviceGetAttribute(&kclk, hipDeviceAttributeWallClockRate, kd));
+        keeper = std::thread([&, kd, kclk, klink]() {
+            CK(hipSetDevice(kd));
+            hipStream_t ks;
+            CK(hipStreamCreateWithFlags(&ks, hipStreamNonBlocking));
+            uint32_t* th = nullptr;
+            if (klink) CK(hipHostMalloc(&th, 64, hipHostMallocCoherent | hipHostMallocPortable));
+            while (!stop.load()) {
+                k_keep<<<1, 32, 0, ks>>>((unsigned long long)kclk * 5ull, th);   /* 5 ms */
+                CK(hipStreamSynchronize(ks));
+            }
+        });
+    }
     const bool mono = o.proto == "mono";
     const bool kmark = o.mark == "kernel";
     const int gb = 64, tb = 256;
@@ -233,6 +267,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < N; ++i) {
             const uint32_t step = (uint32_t)i + 1u;
             if (o.stress && rng() % 64 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 300));
+            if (o.gap_us > 0) {   /* drain, then idle: the next step starts on idle cards */
+                CK(hipStreamSynchronize(sr));
+                std::this_thread::sleep_for(std::chrono::microseconds(o.gap_us));
+            }
             k_stamp<<<1, 1, 0, sr>>>(t_r, 3 * i);
             k_produce<<<gb, tb, 0, sr>>>(src, inbox, nin, step);
             mark(sr, s_in, mono ? step : 1u);
@@ -258,7 +296,9 @@ int main(int argc, char** argv) {
     });
     rank.join();
     helper.join();
-    if (o.load) { stop = true; loader.join(); }
+    stop = true;
+    if (o.load) loader.join();
+    if (keeper.joinable()) keeper.join();
 
     std::vector<unsigned long long> hr((size_t)3 * N), hh((size_t)2 * N);
     uint32_t er4[4], eh4[4];

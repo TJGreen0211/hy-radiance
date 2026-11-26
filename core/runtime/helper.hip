@@ -12,25 +12,37 @@ using rad::HelperStamp;
 
 struct SendArgs {
     uint8_t*     inbox;
+    uint64_t*    s_in;                       /* marked 0 once the copy is out */
+    uint64_t*    s_out;                      /* re-armed (1) first */
     const void*  src[rad::kHelperParts];
     uint64_t     bytes[rad::kHelperParts];   /* the part's whole copy */
     uint64_t     off[rad::kHelperParts];     /* its place in the payload, after the header */
-    HelperStamp* stamp;
-    uint64_t     n;
+    uint64_t*    ctr;                        /* the rank's handshake count, advanced here */
+    HelperStamp* stamps;                     /* the timing ring, or null */
     uint32_t     n_seg, rows, layer, out_row, in_bytes, wide;
 };
 
-/* The copy-out: each part is `rows` packed rows, so one contiguous range into the inbox, which is the
- * helper's uncached VRAM across the link. 16-byte stores where every range allows (a narrow store
- * into uncached peer memory is a link transaction of its own). Each lane fences at system scope after
- * its stores, so the mark that follows on the stream cannot overtake them. */
-__global__ void hl_send(SendArgs a) {
-    const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const uint64_t nth = (uint64_t)gridDim.x * blockDim.x;
+/* The rank's half of a handshake in one dispatch, one workgroup (so no completion counter is
+ * needed): re-arm S_out, copy the parts into the inbox, then mark S_in.
+ *
+ * The re-arm belongs to the previous handshake (the rank waited on S_out == 0 before this pass's
+ * gather); doing it here, before this handshake's S_in mark, is what keeps the helper's next
+ * S_out = 0 from meeting a late re-arm, since the helper writes it only after it sees this mark.
+ * Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
+ * uncached VRAM across the link; 16-byte stores where every range allows (a narrow store into
+ * uncached peer memory is a link transaction of its own). Every lane fences at system scope before
+ * the barrier, so the mark, stored after it with a system-scope release, cannot overtake a byte. */
+__global__ __launch_bounds__(512) void hl_send(SendArgs a) {
+    const uint32_t tid = threadIdx.x, nth = blockDim.x;
     if (tid == 0) {
-        if (a.stamp) a.stamp->t_send = (uint64_t)wall_clock64();
+        __hip_atomic_store(a.s_out, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        /* The count lives on the card, so a recorded pass replays this dispatch unchanged and each
+         * play still makes the next handshake. Only this stream writes it. */
+        const uint64_t n = *a.ctr + 1;
+        *a.ctr = n;
+        if (a.stamps) a.stamps[n % (uint64_t)rad::kHelperRing].t_send = (uint64_t)wall_clock64();
         HelperHdr h{};
-        h.n = a.n;
+        h.n = n;
         h.rows = a.rows;
         h.layer = a.layer;
         h.in_bytes = a.in_bytes;
@@ -53,6 +65,8 @@ __global__ void hl_send(SendArgs a) {
         }
     }
     __threadfence_system();
+    __syncthreads();
+    if (tid == 0) __hip_atomic_store(a.s_in, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 /* A mark: the new value, released at system scope. */
@@ -106,8 +120,11 @@ __global__ void hl_standin(const uint8_t* inbox, uint8_t* outbox, uint64_t n, ui
     __threadfence_system();
 }
 
-__global__ void hl_stamp(HelperStamp* s, int which, uint64_t n) {
+/* Timing stamps around the rank's wait, in the slot of the current handshake (the rank's count). */
+__global__ void hl_stamp(HelperStamp* stamps, int which, const uint64_t* ctr) {
     const uint64_t t = (uint64_t)wall_clock64();
+    const uint64_t n = *ctr;
+    HelperStamp* s = &stamps[n % (uint64_t)rad::kHelperRing];
     if (which == 1) {
         s->t_pre = t;
     } else {
@@ -117,8 +134,9 @@ __global__ void hl_stamp(HelperStamp* s, int which, uint64_t n) {
 }
 
 /* The rank's check of a partial: every 16 bytes must be (0, 0, 0, n). */
-__global__ void hl_check(const uint8_t* outbox, uint32_t rows, uint32_t out_row, uint64_t n,
+__global__ void hl_check(const uint8_t* outbox, uint32_t rows, uint32_t out_row, const uint64_t* ctr,
                          HelperCount* cnt) {
+    const uint64_t n = *ctr;
     __shared__ uint32_t blk;
     if (threadIdx.x == 0) blk = 0;
     __syncthreads();
@@ -151,14 +169,16 @@ constexpr int kGrid = 32, kBlock = 256;
 
 }  /* namespace */
 
-extern "C" int rad_hl_send_launch(uint8_t* inbox, const rad::HelperSeg* seg, int n_seg, uint32_t rows,
-                                  uint64_t n, uint32_t layer, uint32_t out_row, rad::HelperStamp* stamp,
-                                  void* stream) {
+extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
+                                  int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
+                                  rad::HelperStamp* stamps, void* stream) {
     if (n_seg < 0 || n_seg > rad::kHelperParts || rows > (uint32_t)rad::kHelperMaxRows) return -1;
     SendArgs a{};
     a.inbox = inbox;
-    a.stamp = stamp;
-    a.n = n;
+    a.s_in = s_in;
+    a.s_out = s_out;
+    a.ctr = ctr;
+    a.stamps = stamps;
     a.n_seg = (uint32_t)n_seg;
     a.rows = rows;
     a.layer = layer;
@@ -176,7 +196,7 @@ extern "C" int rad_hl_send_launch(uint8_t* inbox, const rad::HelperSeg* seg, int
     if (off > (uint64_t)rad::kHelperMaxRows * rad::kHelperInRowMax) return -1;
     a.in_bytes = (uint32_t)off;
     a.wide = wide ? 1u : 0u;
-    hipLaunchKernelGGL(hl_send, dim3(kGrid), dim3(kBlock), 0, (hipStream_t)stream, a);
+    hipLaunchKernelGGL(hl_send, dim3(1), dim3(512), 0, (hipStream_t)stream, a);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -197,15 +217,15 @@ extern "C" int rad_hl_standin_launch(const uint8_t* inbox, uint8_t* outbox, uint
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamp, int which, uint64_t n, void* stream) {
-    hipLaunchKernelGGL(hl_stamp, dim3(1), dim3(1), 0, (hipStream_t)stream, stamp, which, n);
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, const uint64_t* ctr, void* stream) {
+    hipLaunchKernelGGL(hl_stamp, dim3(1), dim3(1), 0, (hipStream_t)stream, stamps, which, ctr);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, uint64_t n,
+extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, const uint64_t* ctr,
                                    rad::HelperCount* cnt, void* stream) {
     if (rows > (uint32_t)rad::kHelperMaxRows || out_row % 16u) return -1;
-    hipLaunchKernelGGL(hl_check, dim3(16), dim3(kBlock), 0, (hipStream_t)stream, outbox, rows, out_row, n, cnt);
+    hipLaunchKernelGGL(hl_check, dim3(16), dim3(kBlock), 0, (hipStream_t)stream, outbox, rows, out_row, ctr, cnt);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

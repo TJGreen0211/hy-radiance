@@ -11,16 +11,18 @@
  * Per routed layer of a pass the paired rank makes one handshake n (a count each side keeps, one up
  * a handshake; the marks themselves are flags, E-01 D8 option b, since the AQL barrier-value packet
  * a monotonic counter would need is an extension these queues do not take):
- *   rank stream:   copy-out (latent codes, scales, ids, weights; a header with n and the row count)
- *                  into the inbox | store S_in = 0
+ *   rank stream:   one dispatch: store S_out = 1 (the previous handshake's re-arm), copy-out
+ *                  (latent codes, scales, ids, weights; a header with n and the row count) into
+ *                  the inbox, store S_in = 0
  *                  ... the rank's own experts and shared arm ...
- *                  wait S_out == 0 | store S_out = 1 | (check) read the partial, count every 16 B
- *                  not stamped n
+ *                  wait S_out == 0 | (check) read the partial, count every 16 B not stamped n
  *   helper queue:  wait S_in == 0 | store S_in = 1 | stand-in op: partial into the outbox |
  *                  store S_out = 0
- * Both flags start at 1. Each side re-arms the flag it waited on, on its own queue, before it marks
- * the other: the rank's next S_in = 0 follows its wait on this S_out, which the helper sets only
- * after re-arming S_in, so a set never meets a flag still set from the handshake before. The waits
+ * Both flags start at 1. Each side re-arms the flag it waited on, on its own queue, before it next
+ * marks the other (the rank in its next copy-out, ahead of that S_in mark), and the other side sets
+ * a flag only after seeing that mark, so a set never meets a flag still set from the handshake
+ * before. The rank's part is one dispatch and one queue wait a routed layer, which is what it adds
+ * to the step; the helper's queue does the rest. The waits
  * are queue-level (rad_stream_wait_value), so neither side depends on which thread issued first: an
  * event wait binds to the last record issued and would pass on a previous handshake's. Each flag
  * lives in the memory of the box it publishes (S_in and the inbox in the helper's VRAM, S_out and
@@ -28,8 +30,10 @@
  * with each other, and a fine-grained VRAM word another card writes never releases a queue wait
  * (both measured, notes/backlog/measurements/E-01a.md).
  *
- * The rank's two calls are tape host steps (Ctx::helper_send / helper_recv), issued afresh at every
- * play, so n is the current one and a recorded pass never replays an old mark. The helper's queue is
+ * Everything the rank issues is fixed for a pass (the flags are constants, and the handshake count
+ * lives on the rank's card, advanced by the copy-out kernel), so a recorded pass records the
+ * copy-out dispatch and the queue wait and replays them unchanged: the rank's calls cut no stretch
+ * out of the tape. Recording and live issue run the same calls. The helper's queue is
  * issued by its own thread, which runs a bounded distance ahead of the rank and polls (never blocks
  * in a host wait: on an idle server that would read as a stalled device to the stuck-exit watch).
  *
@@ -113,11 +117,10 @@ public:
     /* Counters and timing percentiles so far, one line. Reads device memory through the helper
      * thread's stream copies, so it is cheap and may run while passes are in flight. */
     std::string report();
-    uint64_t handshakes() const { return n_rank_.load(std::memory_order_relaxed); }
 
 private:
     void helper_main();
-    int  snapshot(HelperCount* rank_c, HelperCount* helper_c, std::vector<HelperStamp>* stamps);
+    int  snapshot(HelperCount* rank_c, HelperCount* helper_c, uint64_t* card_n, std::vector<HelperStamp>* stamps);
 
     Opts o_;
     bool open_ = false;
@@ -131,10 +134,12 @@ private:
     HelperCount* rank_cnt_   = nullptr;
     HelperCount* helper_cnt_ = nullptr;
     HelperStamp* stamps_     = nullptr;
+    uint64_t*    ctr_        = nullptr;   /* rank card: the rank's handshake count */
     /* pinned host staging for report() */
     void* host_stage_ = nullptr;
 
-    /* rank thread only (n_rank_ is read by report() on the helper's thread) */
+    /* rank thread only: sends issued live or recorded (a play issues them without the host; the
+     * card's count, ctr_, is the true one). Read by report() on the helper's thread. */
     std::atomic<uint64_t> n_rank_{0};
     bool     pending_ = false;
     int64_t  pend_rows_ = 0, pend_out_ = 0;
@@ -154,17 +159,18 @@ private:
 }  /* namespace rad */
 
 /* helper.hip's launchers (stubs returning -1 in a build without HIP). */
-extern "C" int rad_hl_send_launch(uint8_t* inbox, const rad::HelperSeg* seg, int n_seg, uint32_t rows,
-                                  uint64_t n, uint32_t layer, uint32_t out_row, rad::HelperStamp* stamp,
-                                  void* stream);
+/* The rank's half of a handshake in one dispatch: re-arm S_out, the copy-out, mark S_in. */
+extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
+                                  int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
+                                  rad::HelperStamp* stamps, void* stream);
 extern "C" int rad_hl_mark_launch(uint64_t* word, uint64_t v, void* stream);
 /* The helper's re-arm of S_in: stores 1 unless the stop word is set, so a closing link's queued
  * waits all pass. */
 extern "C" int rad_hl_rearm_launch(uint64_t* word, const uint64_t* stop, void* stream);
 extern "C" int rad_hl_standin_launch(const uint8_t* inbox, uint8_t* outbox, uint64_t n, uint64_t delay_ticks,
                                      rad::HelperCount* cnt, void* stream);
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamp, int which, uint64_t n, void* stream);
-extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, uint64_t n,
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, const uint64_t* ctr, void* stream);
+extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, const uint64_t* ctr,
                                    rad::HelperCount* cnt, void* stream);
 extern "C" int rad_hl_init_launch(rad::HelperCount* cnt, void* stream);
 extern "C" int rad_hl_clock_khz(int device);
