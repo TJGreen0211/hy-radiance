@@ -433,7 +433,11 @@ TEST(lazy_grammar_waiting_work_does_not_grow_with_the_reply) {
     CHECK(g->awaiting_trigger());
     std::printf("  lazy wait: %llu then %llu %s per 20k windows\n", (unsigned long long)first,
                 (unsigned long long)last, radtest::work().unit());
-    CHECK((double)last < (double)first * 1.25);
+    /* Counted in instructions the bound is 1.25. Under the CPU-time fallback (no perf_event_open: the
+     * image's build stage, six tests at a time) the least of three still drifted 1.28x with nothing
+     * changed; a wait that grew with the reply would be several times over 200,000 windows. */
+    const bool cpu_time = std::string(radtest::work().unit()).find("cpu") != std::string::npos;
+    CHECK((double)last < (double)first * (cpu_time ? 1.5 : 1.25));
 }
 
 /* The wait's cost in wall time, for the serial performance tier: flat, and under 5 us a token. */

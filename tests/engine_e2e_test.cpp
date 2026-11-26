@@ -1894,29 +1894,35 @@ const std::vector<int32_t>& repetitive_prompt() {
 TEST(speculation_by_prompt_lookup_returns_the_greedy_tokens) {
     REQUIRE(world().ok);
     for (const Family& f : kSpecFamilies) {
-        Server plain, spec;
-        REQUIRE(plain.start(world().*f.model, kPlain));
-        REQUIRE(spec.start(world().*f.model, kSpec));
-        int status = 0;
-        const json a = post(plain.port, "/completion", completion(repetitive_prompt(), 48));
-        const json b = post(spec.port, "/completion", completion(repetitive_prompt(), 48), &status);
-        CHECK_EQ(status, 200);
-        const std::vector<int32_t> ta = tokens_of(a), tb = tokens_of(b);
-        CHECK_EQ(ta.size(), (size_t)48);
-        if (ta != tb)
-            fprintf(stderr, "    %s plain %s\n    %s spec  %s\n", f.name, show(ta).c_str(), f.name,
-                    show(tb).c_str());
-        CHECK(ta == tb);
-        /* The check means something only when drafts were made and some were wrong. */
-        const int64_t drafted = timing(b, "draft_n");
-        const int64_t accepted = timing(b, "draft_n_accepted");
-        if (!(drafted > accepted && accepted > 0))
-            fprintf(stderr, "    %s drafted %lld, accepted %lld\n", f.name, (long long)drafted,
-                    (long long)accepted);
+        /* How many drafts a run makes follows step timing (tests beside it in the image's build
+         * stage: lfm3 once drafted 4 and kept all 4), so a run that rejected none is run again, up
+         * to three times; every run must give the greedy tokens. */
+        int64_t drafted = 0, accepted = 0;
+        for (int attempt = 0; attempt < 3 && !(drafted > accepted && accepted > 0); ++attempt) {
+            Server plain, spec;
+            REQUIRE(plain.start(world().*f.model, kPlain));
+            REQUIRE(spec.start(world().*f.model, kSpec));
+            int status = 0;
+            const json a = post(plain.port, "/completion", completion(repetitive_prompt(), 48));
+            const json b = post(spec.port, "/completion", completion(repetitive_prompt(), 48), &status);
+            CHECK_EQ(status, 200);
+            const std::vector<int32_t> ta = tokens_of(a), tb = tokens_of(b);
+            CHECK_EQ(ta.size(), (size_t)48);
+            if (ta != tb)
+                fprintf(stderr, "    %s plain %s\n    %s spec  %s\n", f.name, show(ta).c_str(), f.name,
+                        show(tb).c_str());
+            CHECK(ta == tb);
+            /* The check means something only when drafts were made and some were wrong. */
+            drafted = timing(b, "draft_n");
+            accepted = timing(b, "draft_n_accepted");
+            if (!(drafted > accepted && accepted > 0))
+                fprintf(stderr, "    %s drafted %lld, accepted %lld (run %d)\n", f.name, (long long)drafted,
+                        (long long)accepted, attempt + 1);
+            CHECK_EQ(plain.stop(), 0);
+            CHECK_EQ(spec.stop(), 0);
+        }
         CHECK(drafted > accepted);
         CHECK(accepted > 0);
-        CHECK_EQ(plain.stop(), 0);
-        CHECK_EQ(spec.stop(), 0);
     }
 }
 

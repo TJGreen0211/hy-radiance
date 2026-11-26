@@ -500,6 +500,10 @@ TEST(tables_filling_apart_land_their_own_bytes) {
     CHECK(fb.seconds() > 0.0);
     CHECK(std::memcmp(cb.base, sb, (size_t)nb) == 0);
     CHECK(std::memcmp(ca.base, sa, (size_t)na) == 0);
+    /* Each copy is locked memory (2 MiB at least): free them as they are checked, so no more than
+     * two are held at once and the case fits an 8 MiB RLIMIT_MEMLOCK (the image's build stage). */
+    table_copy_free(&ca);
+    table_copy_free(&cb);
 
     /* Dropped without a wait: the destructor joins, so the bytes are there before the free. */
     TableCopy dropped;
@@ -509,6 +513,7 @@ TEST(tables_filling_apart_land_their_own_bytes) {
         REQUIRE_EQ(g.start(f, sa, na, (int64_t)pa.offset, (uint8_t*)dropped.base), (int)RAD_OK);
     }
     CHECK(std::memcmp(dropped.base, sa, (size_t)na) == 0);
+    table_copy_free(&dropped);
 
     /* Read from the wrong file offset (16 bytes on, still inside the container): real bytes,
      * wrong ones, caught by the wait's check. */
@@ -521,9 +526,6 @@ TEST(tables_filling_apart_land_their_own_bytes) {
     CHECK(fwhy.find("does not match") != std::string::npos);
 
     table_copy_free(&bad);
-    table_copy_free(&dropped);
-    table_copy_free(&ca);
-    table_copy_free(&cb);
     f.close();
 }
 
