@@ -19,7 +19,7 @@ extern "C" int rad_hl_rearm_launch(uint64_t*, const uint64_t*, void*) { return -
 extern "C" int rad_hl_standin_launch(const uint8_t*, uint8_t*, uint64_t, uint64_t, rad::HelperCount*, void*) {
     return -1;
 }
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp*, int, const uint64_t*, void*) { return -1; }
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp*, int, uint64_t*, void*) { return -1; }
 extern "C" int rad_hl_check_launch(const uint8_t*, uint32_t, uint32_t, const uint64_t*, rad::HelperCount*, void*) {
     return -1;
 }
@@ -151,8 +151,9 @@ int HelperLink::open(const Opts& o) {
         return RAD_E_DEVICE;
     }
     RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); stand-in op (E-01a), copy-out "
-             "on its own stream%s%s%s%s",
+             "%s%s%s%s%s",
              o.index, o.helper_dev, dev_pci_address(o.helper_dev).c_str(), o.rank, o.rank_dev,
+             o.side ? "on its own stream" : "on the rank's queue",
              o.check ? ", partials checked" : "", o.stress ? ", stress delays" : "",
              o.probe ? ", probe: the rank waits right after its mark" : "", o.timing ? ", timed" : "");
     if (o.keepalive) RAD_INFO("expert helper %d: link keep-alive on (a sleeping kernel reads host memory)", o.index);
@@ -226,9 +227,13 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
     /* The copy-out beside the rank's queue, behind everything issued there so far (the quantiser
      * and the router that wrote what it copies). Nothing overwrites those rows before the rank's
      * wait on this handshake, which follows the copy. */
-    if (rad_event_record(side_ev_, s) < 0 || rad_event_wait(side_, side_ev_) < 0 ||
-        rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
-                           o_.timing ? stamps_ : nullptr, side_) < 0) {
+    RadStream cs = s;
+    if (o_.side) {
+        if (rad_event_record(side_ev_, s) < 0 || rad_event_wait(side_, side_ev_) < 0) return RAD_E_DEVICE;
+        cs = side_;
+    }
+    if (rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
+                           o_.timing ? stamps_ : nullptr, cs) < 0) {
         RAD_ERR("expert helper %d: the copy-out of handshake %llu could not be issued", o_.index,
                 (unsigned long long)n);
         return RAD_E_DEVICE;
@@ -244,7 +249,9 @@ int HelperLink::recv(RadStream s, int layer) {
     if (!open_ || !pending_) return RAD_OK;
     pending_ = false;
     if (o_.timing && rad_hl_stamp_launch(stamps_, 1, ctr_, s) < 0) return RAD_E_DEVICE;
-    RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ));
+    /* Agent scope: no L2 invalidate on the rank every layer. Whatever reads the partial loads it at
+     * system scope (hl_check now; the gather's addend in E-01d must too). */
+    RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ | RAD_WAIT_AGENT));
     if (o_.timing && rad_hl_stamp_launch(stamps_, 2, ctr_, s) < 0) return RAD_E_DEVICE;
     /* S_out is re-armed by the next copy-out, ahead of its S_in mark (hl_send). */
     if (o_.check &&

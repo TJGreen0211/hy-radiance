@@ -123,14 +123,18 @@ __global__ void hl_standin(const uint8_t* inbox, uint8_t* outbox, uint64_t n, ui
     __threadfence_system();   /* the rank's uncached VRAM is written through this card's L2 */
 }
 
-/* Timing stamps around the rank's wait, in the slot of the current handshake (the rank's count). */
-__global__ void hl_stamp(HelperStamp* stamps, int which, const uint64_t* ctr) {
+/* Timing stamps around the rank's wait. Their slot comes from a count the rank's queue keeps itself
+ * (`ctr[1]`, advanced by the stamp after the wait): the copy-out, which advances the handshake count
+ * (`ctr[0]`), may run on another stream and has not necessarily run when the stamp before the wait
+ * does. One send and one wait a handshake, in order, so both counts name the same handshake. */
+__global__ void hl_stamp(HelperStamp* stamps, int which, uint64_t* ctr) {
     const uint64_t t = (uint64_t)wall_clock64();
-    const uint64_t n = *ctr;
-    HelperStamp* s = &stamps[n % (uint64_t)rad::kHelperRing];
     if (which == 1) {
-        s->t_pre = t;
+        stamps[(ctr[1] + 1) % (uint64_t)rad::kHelperRing].t_pre = t;
     } else {
+        const uint64_t n = ctr[1] + 1;
+        ctr[1] = n;
+        HelperStamp* s = &stamps[n % (uint64_t)rad::kHelperRing];
         s->t_post = t;
         __hip_atomic_store(&s->n, n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -147,9 +151,13 @@ __global__ void hl_check(const uint8_t* outbox, uint32_t rows, uint32_t out_row,
     const uint64_t nth = (uint64_t)gridDim.x * blockDim.x;
     const uint64_t w = (uint64_t)rows * out_row / 16u;
     uint32_t bad = 0;
+    /* System-scope loads: the rank's wait acquires at agent scope only, and this card keeps its own
+     * uncached VRAM in L2, so plain loads could return a previous handshake's partial. */
+    const uint64_t* o64 = reinterpret_cast<const uint64_t*>(outbox);
     for (uint64_t k = tid; k < w; k += nth) {
-        const uint4 v = reinterpret_cast<const uint4*>(outbox)[k];
-        bad += (v.x != 0u) | (v.y != 0u) | (v.z != 0u) | (v.w != (uint32_t)n);
+        const uint64_t lo = __hip_atomic_load(&o64[2 * k], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t hi = __hip_atomic_load(&o64[2 * k + 1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        bad += (lo != 0u) | ((uint32_t)hi != 0u) | ((uint32_t)(hi >> 32) != (uint32_t)n);
     }
     if (bad) atomicAdd(&blk, bad);
     __syncthreads();
@@ -230,7 +238,7 @@ extern "C" int rad_hl_standin_launch(const uint8_t* inbox, uint8_t* outbox, uint
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, const uint64_t* ctr, void* stream) {
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, uint64_t* ctr, void* stream) {
     hipLaunchKernelGGL(hl_stamp, dim3(1), dim3(1), 0, (hipStream_t)stream, stamps, which, ctr);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

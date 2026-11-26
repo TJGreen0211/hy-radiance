@@ -101,6 +101,7 @@ public:
         bool probe  = false;     /* the rank waits right after its mark: times the round trip itself */
         bool timing = false;     /* stamps around the rank's wait */
         bool keepalive = false;  /* keep the helper's link out of its idle power state (ASPM L1) */
+        bool side = true;        /* the copy-out on a stream of its own (else on the rank's queue) */
     };
     HelperLink() = default;
     HelperLink(const HelperLink&) = delete;
@@ -142,7 +143,7 @@ private:
     HelperCount* rank_cnt_   = nullptr;
     HelperCount* helper_cnt_ = nullptr;
     HelperStamp* stamps_     = nullptr;
-    uint64_t*    ctr_        = nullptr;   /* rank card: the rank's handshake count */
+    uint64_t*    ctr_        = nullptr;   /* rank card: [0] the handshake count (copy-out), [1] the waits' (stamps) */
     /* pinned host staging for report() */
     void* host_stage_ = nullptr;
 
@@ -184,7 +185,7 @@ extern "C" int rad_hl_mark_launch(uint64_t* word, uint64_t v, void* stream);
 extern "C" int rad_hl_rearm_launch(uint64_t* word, const uint64_t* stop, void* stream);
 extern "C" int rad_hl_standin_launch(const uint8_t* inbox, uint8_t* outbox, uint64_t n, uint64_t delay_ticks,
                                      rad::HelperCount* cnt, void* stream);
-extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, const uint64_t* ctr, void* stream);
+extern "C" int rad_hl_stamp_launch(rad::HelperStamp* stamps, int which, uint64_t* ctr, void* stream);
 extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_t out_row, const uint64_t* ctr,
                                    rad::HelperCount* cnt, void* stream);
 extern "C" int rad_hl_init_launch(rad::HelperCount* cnt, void* stream);

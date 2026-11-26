@@ -160,9 +160,11 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
 extern "C" int64_t rad_xp_behind(int device);
 /* A queue-level wait on a 64-bit word (no kernel spins): the stream stops at this point until
  * `*addr & mask` compares to `value` as `cond` says (RAD_WAIT_EQ or RAD_WAIT_GE, signed), then
- * acquires at agent scope only: what the wait publishes must be uncached memory (or pinned host
- * memory the card does not cache), since a system-scope acquire, which would invalidate the card's
- * L2, is deliberately not taken. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
+ * acquires at system scope, or at agent scope with RAD_WAIT_AGENT. The system-scope acquire
+ * invalidates the card's L2, and it is needed even for "uncached" VRAM: the card holds its own
+ * uncached VRAM in L2, so a reader that follows an agent-scope wait with plain loads can read a
+ * previous handshake's lines (measured: E-01a, v4). With RAD_WAIT_AGENT every reader of the
+ * published memory must load it at system scope. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
  * barrier-AND packet on the word; the barrier-value packet that compares against anything else is
  * an AQL extension its queues do not take) and refuses the rest with RAD_E_UNSUPPORTED.
  *
@@ -177,7 +179,10 @@ extern "C" int64_t rad_xp_behind(int device);
  * queue waits for 0 and re-arms the word on its own queue, and neither depends on which thread
  * issued first (an event wait does). A tape capture records it and a play issues it again, as it
  * does an event wait. RAD_E_UNSUPPORTED on a backend without it. */
-enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1 };
+enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1,
+       /* or'd into `cond`: acquire at agent scope only (no L2 invalidate), for a waiter whose
+        * readers load what the wait publishes with system-scope loads */
+       RAD_WAIT_AGENT = 0x100 };
 extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
                                          int cond);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);

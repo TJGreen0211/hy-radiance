@@ -5913,6 +5913,7 @@ int Engine::open_helpers() {
         o.probe = env_on("RADIANCE_HELPER_PROBE");
         o.timing = env_on("RADIANCE_HELPER_TIMING") || o.probe;
         o.keepalive = env_on("RADIANCE_HELPER_KEEPALIVE");
+        if (const char* v = std::getenv("RADIANCE_HELPER_SIDE"); v && !std::strcmp(v, "0")) o.side = false;
         auto link = std::make_unique<HelperLink>();
         if (const int rc = link->open(o); rc < 0) {
             RAD_ERR("--expert-helpers: helper %zu (device %d) could not be brought up", h, cards[h]);

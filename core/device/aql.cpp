@@ -1538,13 +1538,15 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
  * AMD barrier-value packet, which compares against any value, is an AQL extension this backend's
  * queues do not take on gfx1100 or gfx1201 (the queue faults with an invalid packet format), so
  * value waits are built from zero waits and resets (core/runtime/helper.h). Ordered like a
- * barrier; it acquires at agent scope only (see rad_stream_wait_value). */
+ * barrier; it acquires at system scope, or agent scope with RAD_WAIT_AGENT (device.h). */
 int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, int cond) {
     Stream* s = ours(rs);
     if (!s || !addr || ((uintptr_t)addr & 7u)) {
         device_set_error("rad_stream_wait_value: a foreign stream, or a null or unaligned word");
         return RAD_E_INVAL;
     }
+    const bool agent = (cond & RAD_WAIT_AGENT) != 0;
+    cond &= ~RAD_WAIT_AGENT;
     if (cond != RAD_WAIT_EQ || value != 0 || mask != ~0ull) {
         device_set_error("rad_stream_wait_value: this backend waits only for a whole word to equal 0");
         return RAD_E_UNSUPPORTED;
@@ -1554,6 +1556,7 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
     if (capturing()) {
         TapeRec r;
         r.kind = kTapeValueWait;
+        r.fence = agent ? 1 : 0;   /* replayed with the same acquire */
         r.s = s;
         r.ev = const_cast<void*>(addr);
         t_tape->rec.push_back(r);
@@ -1561,9 +1564,9 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
     hsa_signal_t dep;
     dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
     note_value_word(dep.handle);
-    /* Agent scope: what the wait publishes is uncached memory (device.h), which no cache holds, and
-     * a system-scope acquire would invalidate the card's L2 at every handshake. */
-    return barrier(s, dep, hsa_signal_t{0}, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE);
+    /* System scope unless the caller's readers load at system scope (device.h). */
+    return barrier(s, dep, hsa_signal_t{0}, agent ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM,
+                   HSA_FENCE_SCOPE_NONE);
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
@@ -2917,7 +2920,8 @@ int a_tape_play(RadTape rt, int from, int to) {
         run.end();
         rc = r.kind == kTapeRecord ? a_event_record(r.ev, (RadStream)r.s)
              : r.kind == kTapeWait ? a_event_wait((RadStream)r.s, r.ev)
-                                   : a_wait_value((RadStream)r.s, r.ev, 0, ~0ull, RAD_WAIT_EQ);
+                                   : a_wait_value((RadStream)r.s, r.ev, 0, ~0ull,
+                                                  RAD_WAIT_EQ | (r.fence ? RAD_WAIT_AGENT : 0));
     }
     run.end();
     stamp.end();

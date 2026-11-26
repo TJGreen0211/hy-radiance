@@ -8,8 +8,12 @@
 
 namespace rad {
 
+/* Lane 0 only: a pipelined pass issues one piece on lane 1 while lane 0 runs the other
+ * (arch/hyv4flash, pipe_on1), and two queues making handshakes through one link break its
+ * set / wait / re-arm order (the rank read other handshakes' partials: E-01a, v4). A piece on lane 1
+ * makes none, for its send and its wait alike; prefill is E-01f's. */
 int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row) {
-    if (!helper_ || !helper_->on() || rows <= 0 || rows > kHelperMaxRows || n_parts <= 0 ||
+    if (!helper_ || !helper_->on() || lane_ != 0 || rows <= 0 || rows > kHelperMaxRows || n_parts <= 0 ||
         n_parts > kHelperParts || !parts)
         return RAD_OK;
     HelperSeg seg[kHelperParts];
@@ -25,7 +29,7 @@ int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t
 }
 
 int Ctx::helper_recv(int layer) {
-    if (!helper_ || !helper_->on()) return RAD_OK;
+    if (!helper_ || !helper_->on() || lane_ != 0) return RAD_OK;
     const int rc = helper_->recv(cur_stream(), layer);
     if (rc < 0) return abort_step_msg(0, rc, fmt("the expert helper's wait at layer %d failed", layer));
     return RAD_OK;
