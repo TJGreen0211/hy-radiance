@@ -471,7 +471,7 @@ __global__ void __launch_bounds__(NW * 32)
                                   int32_t* sorted, int32_t* off, int32_t* cnt, uint16_t* gate,
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp, int m,
                                   int ne, int n_local, int k, int norm, float factor, int base,
-                                  r4d_moesort::Protect prot) {
+                                  r4d_moesort::Protect prot, const uint32_t* mask) {
     if (CH::on) r4d_chain_wait();
     __shared__ r4d_moesort::ScatterLds<NW> sl;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -482,7 +482,8 @@ __global__ void __launch_bounds__(NW * 32)
                       base;
         if (lane < k)
             sl.e[r * k + lane] =
-                e >= 0 && e < n_local ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
+                e >= 0 && e < n_local && !r4d_moesort::dropped(mask, e)
+                    ? r4d_moesort::sort_place(e, (uint32_t)n_local, prot) : -1;
         if (gate && !lane) gate[(long)r * gp] = f32_to_bf16(1.0f);
     }
     lds_barrier();
@@ -546,8 +547,8 @@ int router_group_body(const RadArgs* a, RadStream stream) {
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
                     (int)ne, (int)k, (int)ng, (int)kg, norm, factor);
 }
-/* Operands: router_sigmoid_topk's four, moe_scatter's three outputs, then the optional gate and the
- * optional inverse. The sort is the single-workgroup form, so M * top_k must fit it; a larger pass
+/* Operands: router_sigmoid_topk's four, moe_scatter's three outputs, then the optional gate, the
+ * optional inverse and the optional drop mask (moe_scatter_inv's; r4d_moe_sort.h `dropped`). The sort is the single-workgroup form, so M * top_k must fit it; a larger pass
  * is refused rather than served at another cost. */
 int router_scatter_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
@@ -555,6 +556,7 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
     const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];
     const RadTensor* gate = a->n_t > 7 ? r4d_opt(a, 7) : nullptr;
     const RadTensor* inv = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
+    const RadTensor* mask = r4d_opt(a, 9);
     const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0);
     const long nl = r4d_geti_or(a, "n_local", ne), base = r4d_geti_or(a, "expert_base", 0);
     const float factor = (float)r4d_getf(a, "route_scale", 0);
@@ -577,6 +579,10 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
         r4d_numel(off) < nl + 1 || r4d_numel(cnt) < nl ||
         (inv && (!r4d_contig(inv) || r4d_numel(inv) < T)))
         return RAD_E_SHAPE;
+    /* A mask is a moe_scatter_inv operand: the fused op takes it only with the inverse. */
+    if (mask && (!inv || (mask->dtype != RAD_I32 && mask->dtype != RAD_U32) || !r4d_contig(mask) ||
+                 r4d_numel(mask) < (nl + 31) / 32))
+        return RAD_E_SHAPE;
     long long grows = 0;
     const long long gp = gate ? r4d_rows_pitch(gate, 1, &grows) : 0;
     if (gate && (gp < 1 || grows < m)) return RAD_E_SHAPE;
@@ -594,7 +600,7 @@ int router_scatter_body(const RadArgs* a, RadStream stream) {
                     (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,        \
                     inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
                     ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne, (int)nl, (int)k, norm,  \
-                    factor, (int)base, prot)
+                    factor, (int)base, prot, mask ? (const uint32_t*)mask->data : nullptr)
 #define R4D_RSS_I(OWN, NW, INV)                                                                    \
     return ch ? R4D_RSS_C(OWN, NW, INV, r4dchain) : R4D_RSS_C(OWN, NW, INV, R4dUnchained)
 #define R4D_RSS(OWN, NW)                                                                           \

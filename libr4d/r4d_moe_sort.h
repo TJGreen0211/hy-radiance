@@ -44,6 +44,15 @@ __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const
     return e - below;
 }
 
+/* The drop mask (moe_scatter_inv's and router_sigmoid_topk_scatter's optional `mask` operand): a
+ * bit per local expert, u32 words, bit e % 32 of word e / 32. A set bit drops every slot routed to
+ * that expert, as a slot outside the slice is dropped: no row, no count, -1 in the inverse. An
+ * expert helper card computes those experts instead (notes/backlog/design/E-01.md D3). Null is
+ * none, and every output is then the unmasked sort's. */
+__device__ __forceinline__ bool dropped(const uint32_t* __restrict__ mask, int32_t e) {
+    return mask && ((mask[e >> 5] >> (e & 31)) & 1u);
+}
+
 /* `protect`, a comma list of local expert indices: strictly ascending, inside the slice, at most
  * kMaxProtect. Absent or empty is none. */
 inline int protect_of(const RadArgs* a, long long n_local, Protect* p) {
@@ -183,7 +192,7 @@ template <bool INV, class CH = R4dUnchained>
 __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
-    int32_t* __restrict__ inv) {
+    int32_t* __restrict__ inv, const uint32_t* __restrict__ mask = nullptr) {
     /* CH `r4dchain`: the chained form (r4d_chain.h); the one workgroup has no early return. */
     if (CH::on) r4d_chain_wait();
     __shared__ ScatterLds<kScatWaves> sl;
@@ -191,7 +200,8 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) sl.cnt[e] = 0;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = ids[i] - base;
-        sl.e[i] = (e >= 0 && e < (int32_t)n_expert) ? sort_place(e, n_expert, prot) : -1;
+        sl.e[i] = (e >= 0 && e < (int32_t)n_expert && !dropped(mask, e))
+                      ? sort_place(e, n_expert, prot) : -1;
     }
     lds_barrier();
     scatter_small_place<kScatWaves, INV>(sorted, off, cnt, T, n_expert, sl, inv);

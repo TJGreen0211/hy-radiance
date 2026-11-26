@@ -1203,6 +1203,10 @@ static const RadOperandSpec oMoeScatterInv[] = {
     { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count",  RAD_OPD_OUT, 0 },
     { "inverse",       RAD_OPD_OUT, 0 },
+    /* Optional: a bit per local expert (u32 words, bit e % 32 of word e / 32); a set bit drops
+     * that expert's slots as if routed outside the slice. An expert helper card serves them
+     * (notes/backlog/design/E-01.md D3). */
+    { "mask",          RAD_OPD_IN,  1 },
 };
 /* `a_order` ("token" or "sorted") says which rows the activation has: one per token, gathered
  * through sorted_tok, or one per (token, slot) already in scatter order. A routed block's two
@@ -2291,7 +2295,7 @@ static const RadOperandSpec oRouterSigmoidScatter[] = {
     { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
     { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_OUT, 1 },
-    { "inverse", RAD_OPD_OUT, 1 }
+    { "inverse", RAD_OPD_OUT, 1 },      { "mask", RAD_OPD_IN, 1 }
 };
 /* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */
@@ -4087,7 +4091,7 @@ static const RadOpSchema kSchemas[] = {
            "present the ungated shared arm's `fill` of its gate with 1; with `inverse` the sort is "
            "`moe_scatter_inv`. Every output is the bytes the separate launches write, including a "
            "row with fewer finite ranks than top_k. Bounded by the sort's single-workgroup form: "
-           "M * top_k <= 1024, refused above."),
+           "M * top_k <= 1024, refused above. `mask` is `moe_scatter_inv`'s and needs `inverse`."),
     SCHEMA("router_topk", pRouterTopk, oRouterTopk,
            "softmax over ALL n_expert logits, then the top_k of them by value with ties to the "
            "lower expert id, then -- if `norm` -- the kept weights renormalised to sum to one. The "
@@ -4124,7 +4128,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("moe_scatter_inv", pMoeScatter, oMoeScatterInv,
            "`moe_scatter`, also writing `inverse`: for every slot token*top_k + slot its row in "
            "`sorted_tok`, -1 for a dropped slot. That is the table `moe_gather` builds from "
-           "`sorted_tok` before it sums, so `moe_gather_inv` reads it instead."),
+           "`sorted_tok` before it sums, so `moe_gather_inv` reads it instead. With `mask` (a bit "
+           "per local expert, u32 words) a slot whose expert's bit is set is dropped too: no row, "
+           "no count, -1 in `inverse`."),
     SCHEMA("moe_gather_inv", pMoeGather, oMoeGatherInv,
            "`moe_gather` reading the slot table `moe_scatter_inv` wrote instead of rebuilding it "
            "from `sorted_tok`: the same sums in ascending slot order, the same bytes."),

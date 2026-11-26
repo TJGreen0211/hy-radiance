@@ -23903,6 +23903,84 @@ static void moefuse_router(const Plugin& pl, int64_t rows, int mode, int iters,
               same);
 }
 
+/* moe_scatter_inv's drop mask (E-01 D3) at Hy4's shape (512 experts, top 16): the sort's four
+ * outputs against a host model of the stable sort in which a masked expert's slots are dropped as
+ * an out-of-slice one is (no row, no count, -1 in the inverse), in the one-workgroup form and the
+ * three-pass one (above 1024 slots, every prefill chunk). `pattern` 0 is an all-clear mask, which
+ * must give the unmasked sort's bytes; 1 every third expert; 2 a contiguous band of 160 experts
+ * and expert 511, the shape of a helper's band. */
+static void scatter_mask_check(const Plugin& pl, int64_t rows, int pattern) {
+    const RadKernelInfo* si = find(pl, "moe_scatter_inv_i32");
+    if (!si) { ok("moe_scatter_inv_i32 mask", false, "the row is absent"); return; }
+    const int64_t ne = 512, k = 16, slots = rows * k;
+    std::vector<int32_t> ids((size_t)slots);
+    for (int64_t r = 0; r < rows; ++r) {
+        std::vector<int32_t> pool((size_t)ne);
+        for (int64_t e = 0; e < ne; ++e) pool[(size_t)e] = (int32_t)e;
+        for (int64_t j = 0; j < k; ++j) {
+            const int64_t pick = j + (int64_t)(st_mix32((uint32_t)(r * 131 + j)) % (uint32_t)(ne - j));
+            std::swap(pool[(size_t)j], pool[(size_t)pick]);
+            ids[(size_t)(r * k + j)] = pool[(size_t)j];
+        }
+    }
+    std::vector<uint32_t> mask((size_t)ne / 32, 0u);
+    auto drop = [&](int64_t e) { mask[(size_t)e / 32] |= 1u << (e % 32); };
+    if (pattern == 1) for (int64_t e = 0; e < ne; e += 3) drop(e);
+    if (pattern == 2) { for (int64_t e = 200; e < 360; ++e) drop(e); drop(511); }
+    auto dropped = [&](int32_t e) { return ((mask[(size_t)e / 32] >> (e % 32)) & 1u) != 0; };
+    /* the host model */
+    std::vector<int32_t> cnt((size_t)ne, 0), off((size_t)ne + 1, 0), srt((size_t)slots, -1),
+        inv((size_t)slots, -1);
+    for (int32_t e : ids) if (!dropped(e)) ++cnt[(size_t)e];
+    for (int64_t e = 0; e < ne; ++e) off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
+    std::vector<int32_t> seen((size_t)ne, 0);
+    for (int64_t i = 0; i < slots; ++i) {
+        const int32_t e = ids[(size_t)i];
+        if (dropped(e)) continue;
+        const int32_t at = off[(size_t)e] + seen[(size_t)e]++;
+        srt[(size_t)at] = (int32_t)i;
+        inv[(size_t)i] = at;
+    }
+    void* d_ids = dalloc((size_t)slots * 4);
+    void* d_msk = dalloc(mask.size() * 4);
+    const size_t sz[4] = { (size_t)slots * 4 + 64, (size_t)(ne + 1) * 4 + 64, (size_t)ne * 4 + 64,
+                           (size_t)slots * 4 + 64 };
+    void* o[4];
+    for (int j = 0; j < 4; ++j) o[j] = dalloc(sz[j]);
+    if (!d_ids || !d_msk || !o[0] || !o[1] || !o[2] || !o[3]) {
+        ok("moe_scatter_inv_i32 mask", false, "allocation failed");
+        return;
+    }
+    st_memcpy(d_ids, ids.data(), ids.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_msk, mask.data(), mask.size() * 4, hipMemcpyHostToDevice);
+    for (int j = 0; j < 4; ++j) st_memset(o[j], 0xa5, sz[j]);
+    std::vector<RadParam> p = { PI("M", rows), PI("n_expert", ne), PI("top_k", k) };
+    std::vector<RadTensor> t = { T(d_ids, RAD_I32, { rows, k }), T(o[0], RAD_I32, { slots }),
+                                 T(o[1], RAD_I32, { ne + 1 }), T(o[2], RAD_I32, { ne }),
+                                 T(o[3], RAD_I32, { slots }),
+                                 T(d_msk, RAD_U32, { (int64_t)mask.size() }) };
+    RadArgs a{};
+    a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
+    const int64_t need = si->scratch ? si->scratch(&a) : 0;
+    if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    const int rc = si->launch(&a, nullptr);
+    const bool ran = rc == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+    static const char* const kOut[4] = { "sorted", "offsets", "counts", "inverse" };
+    const std::vector<int32_t>* want[4] = { &srt, &off, &cnt, &inv };
+    int first = -1;
+    for (int j = 0; j < 4 && ran; ++j) {
+        const std::vector<uint8_t> got = fetch_bytes(o[j], sz[j]);
+        const size_t n = want[j]->size() * 4;
+        bool good = std::memcmp(got.data(), want[j]->data(), n) == 0;
+        for (size_t b = n; b < sz[j]; ++b) good = good && got[b] == 0xa5;   /* the tail untouched */
+        if (!good && first < 0) first = j;
+    }
+    ok(fmt("moe_scatter_inv_i32 drop mask at M=%lld (%lld slots), %s", (long long)rows,
+           (long long)slots, pattern == 0 ? "all clear" : pattern == 1 ? "every third expert"
+                                                       : "a band of 160 + one").c_str(),
+       ran && first < 0, !ran ? fmt("rc %d", rc) : first < 0 ? "" : fmt("%s differ", kOut[first]));
+}
+
 /* moe_scatter_inv and moe_gather_inv against moe_scatter and moe_gather at GLM's shape (288 experts,
  * top 8, 4096 wide, f32 routing weights, the ungated shared arm folded in): the sort's three outputs,
  * the inverse against the table built from `sorted`, and the gathered rows, byte for byte. Each row
@@ -39116,6 +39194,9 @@ static void device_phase(const Plugin& pl) {
         /* 512 slots is moe_gather's self-scan bound, 1024 the sort's one workgroup. */
         for (int64_t rows : { 1, 6, 48, 64, 65, 128, 129, 256 })
             for (bool slice : { false, true }) moefuse_gather(pl, rows, slice, -1);
+        /* the drop mask, both sort forms: 1024 slots is the one-workgroup bound at top 16 */
+        for (int64_t rows : { 1, 6, 30, 64, 65, 256, 4096 })
+            for (int pattern : { 0, 1, 2 }) scatter_mask_check(pl, rows, pattern);
     }
     if (sel("dsa_pool_fp8")) {
         for (int64_t rows : { 1, 7, 33, 2048 })

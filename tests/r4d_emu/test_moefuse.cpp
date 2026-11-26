@@ -68,7 +68,7 @@ int32_t place_of(int32_t e, int nl, const std::vector<int>& prot) {
     return e - below;
 }
 SortModel sort_model(const std::vector<int32_t>& ids, int M, int k, int ip, int nl, int base,
-                     const std::vector<int>& prot) {
+                     const std::vector<int>& prot, const uint32_t* mask = nullptr) {
     const int T = M * k;
     std::vector<int32_t> place((size_t)T);
     SortModel s;
@@ -77,7 +77,8 @@ SortModel sort_model(const std::vector<int32_t>& ids, int M, int k, int ip, int 
     s.sorted.assign((size_t)T, -1);
     for (int i = 0; i < T; ++i) {
         const int32_t e = ids[(size_t)(i / k) * ip + i % k] - base;
-        place[(size_t)i] = e >= 0 && e < nl ? place_of(e, nl, prot) : -1;
+        const bool drop = mask && e >= 0 && e < nl && ((mask[e / 32] >> (e % 32)) & 1u);
+        place[(size_t)i] = e >= 0 && e < nl && !drop ? place_of(e, nl, prot) : -1;
         if (place[(size_t)i] >= 0) ++s.cnt[(size_t)place[(size_t)i]];
     }
     for (int e = 0; e < nl; ++e) s.off[(size_t)e + 1] = s.off[(size_t)e] + s.cnt[(size_t)e];
@@ -106,7 +107,7 @@ struct Scatter {
     std::vector<int32_t> sorted, off, cnt, inv;
 };
 Scatter scatter_kernel(const std::vector<int32_t>& ids, int nl, int base, const char* protect,
-                       bool with_inv) {
+                       bool with_inv, const uint32_t* mask = nullptr) {
     const int T = (int)ids.size();
     Scatter s;
     s.sorted.assign((size_t)T, kPoison);
@@ -126,11 +127,11 @@ Scatter scatter_kernel(const std::vector<int32_t>& ids, int nl, int base, const 
     if (with_inv)
         R4D_EMIT(nullptr, (r4d_moesort::scatter_small_kernel<true>), dim3(1), dim3(256), 0,
                  ids.data(), s.sorted.data(), s.off.data(), s.cnt.data(), (uint32_t)T, (uint32_t)nl,
-                 (int32_t)base, prot, s.inv.data());
+                 (int32_t)base, prot, s.inv.data(), mask);
     else
         R4D_EMIT(nullptr, (r4d_moesort::scatter_small_kernel<false>), dim3(1), dim3(256), 0,
                  ids.data(), s.sorted.data(), s.off.data(), s.cnt.data(), (uint32_t)T, (uint32_t)nl,
-                 (int32_t)base, prot, (int32_t*)nullptr);
+                 (int32_t)base, prot, (int32_t*)nullptr, mask);
     return s;
 }
 
@@ -140,6 +141,7 @@ struct RouterShape {
     int nl, base;          /* the slice: nl 0 is the whole router */
     const char* protect;
     bool gate;
+    int drop;              /* the drop mask (`mask`): every drop-th local expert from 1; 0 none */
 };
 
 void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
@@ -155,6 +157,11 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
         { 48, 512, 8, 1, 0, 0, 0, nullptr, true },     { 32, 32, 32, 0, 1, 0, 0, nullptr, true },
         { 8, 512, 16, 1, 0, 0, 0, nullptr, true },     { 9, 512, 16, 1, 1, 0, 0, nullptr, true },
         { 16, 512, 16, 1, 2, 0, 0, nullptr, true },    { 5, 300, 10, 1, 2, 0, 0, "0,299", true },
+        /* the drop mask: Hy4's decode shapes, a slice with protected experts, one bit in two */
+        { 1, 512, 16, 1, 0, 0, 0, nullptr, true, 3 },  { 6, 512, 16, 1, 0, 0, 0, nullptr, true, 3 },
+        { 30, 512, 16, 1, 1, 0, 0, nullptr, false, 7 },
+        { 24, 288, 8, 1, 1, 96, 32, "3,7,90", true, 5 }, { 64, 512, 16, 1, 0, 0, 0, nullptr, true, 2 },
+        { 16, 512, 16, 1, 2, 0, 0, nullptr, true, 1 },
     };
     std::uniform_int_distribution<int> ud(-1000, 1000);
     for (const RouterShape& sh : shapes) {
@@ -173,6 +180,11 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
                 for (int j = 0; j < r % 5; ++j)
                     lg[(size_t)r * lp + (size_t)(ud(rng) + 1000) % ne] = 0.25f * (float)j;
             }
+        /* bit e of the mask: local expert e is dropped; past nl stays clear */
+        std::vector<uint32_t> mask((size_t)(nl + 31) / 32 + 1, 0u);
+        if (sh.drop)
+            for (int e = 1; e < nl; e += sh.drop) mask[(size_t)e / 32] |= 1u << (e % 32);
+        const uint32_t* mp = sh.drop ? mask.data() : nullptr;
         std::vector<int> prot;
         if (sh.protect)
             for (const char* p = sh.protect; *p;) {
@@ -258,12 +270,12 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
             ++fails;
             continue;
         }
-        const SortModel ref = sort_model(ids_ref, M, k, ip, nl, base, prot);
+        const SortModel ref = sort_model(ids_ref, M, k, ip, nl, base, prot, mp);
         /* moe_scatter's own kernel over the ids, contiguous as it reads them, held to the model;
          * with the inverse, which must be the table the gather builds from `sorted`. */
         std::vector<int32_t> flat((size_t)T);
         for (int i = 0; i < T; ++i) flat[(size_t)i] = ids_ref[(size_t)(i / k) * ip + i % k];
-        Scatter ks = scatter_kernel(flat, nl, base, sh.protect, true);
+        Scatter ks = scatter_kernel(flat, nl, base, sh.protect, true, mp);
         ++cases;
         if (ks.rc != RAD_OK || ks.sorted != ref.sorted || ks.off != ref.off || ks.cnt != ref.cnt ||
             ks.inv != inverse_of(ref.sorted)) {
@@ -278,7 +290,7 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
                 inv((size_t)T + 4, kPoison);
             std::vector<float> w((size_t)M * wp, -7.25f);
             std::vector<uint16_t> gate((size_t)(M + 2) * gp, kGatePoison);
-            RadTensor tf[9];
+            RadTensor tf[10];
             std::memcpy(tf, t, sizeof t);
             tf[2].data = ids.data();
             tf[3].data = w.data();
@@ -288,9 +300,27 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
             tf[7].data = sh.gate ? gate.data() : nullptr;
             tf[8] = tf[4];
             tf[8].data = inv.data();
+            tf[9] = tf[6];
+            tf[9].dtype = RAD_U32;
+            tf[9].shape[0] = (int64_t)mask.size();
+            tf[9].data = mask.data();
             RadArgs a{};
             a.t = tf;
             a.n_t = with_inv ? 9 : 8;
+            if (sh.drop) {
+                /* the mask is moe_scatter_inv's: without the inverse the fused op refuses it */
+                tf[8].data = with_inv ? inv.data() : nullptr;
+                a.n_t = 10;
+                if (!with_inv) {
+                    ++cases;
+                    if (r4d_rad_router_sigmoid_topk_scatter(&a, nullptr) != RAD_E_SHAPE) {
+                        std::printf("FAIL router_sigmoid_topk_scatter took a mask without the "
+                                    "inverse at M=%d ne=%d\n", M, ne);
+                        ++fails;
+                    }
+                    continue;
+                }
+            }
             a.p = p.data();
             a.n_p = n_p;
             ++cases;
@@ -315,9 +345,9 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
             if (rc != RAD_OK || bad) {
                 std::printf(
                     "FAIL router_sigmoid_topk_scatter at M=%d ne=%d k=%d mode %d slice %d+%d%s%s%s "
-                    "(rc %d, %d mismatching outputs)\n",
+                    "drop %d (rc %d, %d mismatching outputs)\n",
                     M, ne, k, sh.mode, base, nl, sh.protect ? " protect " : "",
-                    sh.protect ? sh.protect : "", with_inv ? " with inverse" : "", rc, bad);
+                    sh.protect ? sh.protect : "", with_inv ? " with inverse" : "", sh.drop, rc, bad);
                 ++fails;
             }
         }

@@ -352,7 +352,7 @@ extern "C" int r4d_fuse_swiglu_clamped_had_quant_i8g(const RadParam* p, int n_p,
  * (kernel: libr4d/r4d_glm.hip, router_sigmoid_scatter_kernel)
  *
  * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
- *           [6] expert_count  [7] gate?  [8] inverse?
+ *           [6] expert_count  [7] gate?  [8] inverse?  [9] mask? (with the inverse only)
  *
  * The sort runs over this rank's slice, so `moe_scatter`'s `n_expert` is the fused op's `n_local`;
  * with the inverse it is `moe_scatter_inv`. The fill steps in only with the gate.
@@ -373,9 +373,12 @@ extern "C" int r4d_fuse_router_sigmoid_topk_scatter(const RadParam* p, int n_p, 
     }
     case 1: {
         const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        const bool mask = RAD_FUSE_HAS(present, 9) != 0;
+        if (mask && !inv) return RAD_E_UNSUPPORTED;
         Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
         s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
          .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (mask) return s.wire({ 2, 4, 5, 6, 8, 9 });   /* ... inverse, mask */
         if (inv) return s.wire({ 2, 4, 5, 6, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
         return s.wire({ 2, 4, 5, 6 });              /* expert_ids, sorted_tok, offset, count */
     }
