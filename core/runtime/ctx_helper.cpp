@@ -23,7 +23,10 @@ int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t
         seg[i].src = base + parts[i].r0 * parts[i].row_bytes;
         seg[i].row_bytes = parts[i].row_bytes;
     }
-    const int rc = helper_->send(cur_stream(), layer, seg, n_parts, rows, out_row);
+    /* The layer's drop mask goes with the rows, so the helper computes exactly what the ranks dropped. */
+    const uint32_t* m = hband_ && layer >= 0 && layer < hband_layers_ ? hband_ + (size_t)layer * hband_words_ : nullptr;
+    const int rc = helper_->send(cur_stream(), layer, seg, n_parts, rows, out_row, m,
+                                 m ? (uint32_t)hband_words_ : 0u);
     if (rc < 0) return abort_step_msg(0, rc, fmt("the expert helper's copy-out at layer %d failed", layer));
     return RAD_OK;
 }

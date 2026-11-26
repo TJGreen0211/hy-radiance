@@ -797,8 +797,14 @@ void Engine::close_helpers() {
         r->ctx.helper_attach(nullptr);
         r->ctx.helper_band(nullptr, 0, 0);
     }
-    for (void* m : helper_masks_) rad_dev_free(m, RAD_MEM_DEVICE);
+    for (size_t i = 0; i < helper_masks_.size(); ++i) {
+        if (i < hmask_ev_.size() && hmask_ev_[i]) { (void)rad_event_sync(hmask_ev_[i]); rad_event_destroy(hmask_ev_[i]); }
+        if (i < hmask_pin_.size() && hmask_pin_[i]) rad_dev_free(hmask_pin_[i], RAD_MEM_HOST_PINNED);
+        rad_dev_free(helper_masks_[i], RAD_MEM_DEVICE);
+    }
     helper_masks_.clear();
+    hmask_ev_.clear();
+    hmask_pin_.clear();
     /* The ops' buffers and the band stay with a computing helper's parked queue (HelperLink::close):
      * its queued packets name them. */
     if (helper_ops_ && helper_ops_->ready()) {
@@ -1281,10 +1287,55 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
+/* The band's masks follow residency: a band expert resident in VRAM on every rank is computed by
+ * the ranks, the rest by the helper (rank 0 sends the layer's mask with its rows, so the helper
+ * computes exactly what the ranks drop). Every 16th step boundary, with every rank thread parked: a
+ * changed mask is copied to each rank's table on its compute stream, ahead of the step's passes,
+ * and only when every rank's previous copy has landed, so all ranks change at the same step. A
+ * residency the mask has not caught up with costs speed only: the ranks keep the pooled copies. */
+void Engine::helper_mask_refresh() {
+    if (band_units_.empty() || helper_masks_.size() != ranks_.size() || hmask_words_ <= 0) return;
+    if (++hmask_tick_ % 16 != 0) return;
+    for (RadEvent e : hmask_ev_)
+        if (!e || rad_event_query(e) == 0) return;   /* the last copy is still queued */
+    std::vector<uint32_t> want(hmask_now_.size(), 0u);
+    int64_t dropped = 0;
+    for (const HelperBandUnit& bu : band_units_) {
+        bool all = true;
+        for (size_t ri = 0; ri < ranks_.size() && all; ++ri) {
+            const Rank& r = *ranks_[ri];
+            const int32_t u = bu.unit[ri];
+            const Tier t = u < 0 ? Tier::HostPinned
+                                 : r.heat.enabled() ? r.heat.tier_published(u) : r.plan.units[(size_t)u].tier;
+            all = t == Tier::VRAM;
+        }
+        if (all) continue;
+        want[(size_t)bu.layer * hmask_words_ + (size_t)(bu.expert / 32)] |= 1u << (bu.expert % 32);
+        ++dropped;
+    }
+    if (want == hmask_now_) return;
+    const int64_t bytes = (int64_t)want.size() * 4;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        if (rad_dev_set(r.device) < 0 || !hmask_pin_[ri]) return;
+        std::memcpy(hmask_pin_[ri], want.data(), (size_t)bytes);
+        if (rad_memcpy_async(helper_masks_[ri], hmask_pin_[ri], bytes, r.ctx.stream()) < 0 ||
+            rad_event_record(hmask_ev_[ri], r.ctx.stream()) < 0) {
+            RAD_ERR("expert helpers: the band mask's copy to rank %d failed", r.index);
+            step_status_.store(RAD_E_DEVICE, std::memory_order_release);
+            return;
+        }
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    hmask_now_ = std::move(want);
+    hmask_dropped_ = dropped;
+}
+
 int Engine::prepare_release(const RadBatch* b, bool ahead) {
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
     if (const int as = arena_step(b, ahead); as < 0) return as;
+    helper_mask_refresh();
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
@@ -3516,6 +3567,7 @@ int Engine::run_server() {
                 s.experts.layer_units.assign((size_t)n_layer, 0);
                 s.experts.layer_resident.assign((size_t)n_layer, 0);
                 s.experts.layer_helper.assign((size_t)n_layer, 0);
+                s.experts.helper_dropped = hmask_dropped_;
                 for (size_t u = 0; u < p.units.size(); ++u) {
                     const MoveUnit& mu = p.units[u];
                     if (mu.expert < 0 || mu.layer < 0) continue;

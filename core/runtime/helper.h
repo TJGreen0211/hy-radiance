@@ -67,6 +67,10 @@ constexpr int     kHelperParts     = 4;
 constexpr int64_t kHelperInRowMax  = 4096;    /* copy-out bytes a row; Hy4's is 1,712 (E-01 D5) */
 constexpr int64_t kHelperOutRowMax = 8192;    /* partial bytes a row; Hy4's f32 latent is 6,144 */
 constexpr int     kHelperRing      = 8192;    /* timing samples kept */
+/* The inbox's mask words (the experts the ranks dropped at this layer, which the helper computes):
+ * at a fixed offset past the largest payload, `HelperHdr::pad[0]` of them. */
+constexpr int64_t  kHelperMaskOff   = 64 + (int64_t)kHelperMaxRows * kHelperInRowMax;
+constexpr uint32_t kHelperMaskWords = 16;
 
 /* The inbox's first 64 bytes. */
 struct HelperHdr {
@@ -130,7 +134,8 @@ public:
     /* The rank's thread, on stream `s` of the rank's card. send copies `n_seg` parts of `rows` rows
      * and marks; recv waits for the partial (and checks it) if a send is outstanding. A pass the
      * link does not serve (too tall, a part too wide) is no handshake at all: both return RAD_OK. */
-    int  send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row);
+    int  send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row,
+              const uint32_t* mask = nullptr, uint32_t mask_words = 0);
     int  recv(RadStream s, int layer);
 
     /* Counters and timing percentiles so far, one line. Reads device memory through the helper
@@ -188,7 +193,7 @@ private:
 /* The rank's half of a handshake in one dispatch: the copy-out, then mark S_in (`s_out` unused). */
 extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
                                   int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
-                                  rad::HelperStamp* stamps, void* stream);
+                                  rad::HelperStamp* stamps, void* stream, const uint32_t* mask = nullptr, uint32_t mask_words = 0);
 extern "C" int rad_hl_mark_launch(uint64_t* word, uint64_t v, void* stream);
 /* The helper's re-arm of S_in: stores 1 unless the stop word is set, so a closing link's queued
  * waits all pass. */
@@ -209,5 +214,7 @@ extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, 
                                   const int32_t* remap, void* const* tabs_all, void** tabs_cur,
                                   uint32_t* cur, uint32_t n_layer, uint32_t n_expert, uint32_t n_embd,
                                   uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, void* stream);
+extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes, void* stream);
+extern "C" int rad_hl_mark_late_launch(uint64_t* word, const uint32_t* cur, void* stream);
 extern "C" int rad_hl_put_launch(const uint16_t* part, uint8_t* outbox, const uint32_t* cur, uint32_t row_bytes,
                                  uint32_t out_row_max, void* stream);

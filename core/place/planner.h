@@ -109,9 +109,10 @@ struct MoveUnit {
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
     /* An expert helper card holds this unit's whole expert (notes/backlog/design/E-01.md D7): the
-     * band, ranked right after the static residents. The rank keeps its pooled copy (D12) and
-     * still computes it on the passes the helper does not serve, but never promotes it: it is not
-     * movable, so neither heat nor the lent slots' fill takes it into VRAM. */
+     * band, ranked right after the static residents. The rank keeps its pooled copy (D12) and the
+     * unit stays movable: where the lent slots have room the mover promotes it like any pooled
+     * unit, and while it is resident on every rank the ranks compute it themselves (the engine's
+     * mask follows residency, Engine::helper_mask_refresh). */
     bool    helper = false;
 };
 

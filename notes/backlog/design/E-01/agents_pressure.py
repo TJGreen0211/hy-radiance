@@ -2,6 +2,7 @@
 # Phase 1 prefills each session (max_tokens 1). Phase 2 decodes all N at once from cached
 # contexts. Phase 3 decodes all N again with a cold 40K prompt arriving mid-way.
 # /stats is polled throughout; expert counters are per card.
+#   python3 -I agents_pressure.py DIR [N] [quick]   # quick: phases 1-2 only
 import json, sys, time, uuid, threading, urllib.request
 
 S = sys.argv[1]
@@ -114,5 +115,7 @@ def decode_phase(label, n, cold=None):
 
 
 decode_phase(f"phase 2: {N} agents decode 384 tokens each from their ~100K contexts", 384)
-decode_phase(f"phase 3: {N} agents decode 768 tokens each; a cold 40K prompt arrives after 4 s", 768, cold=4)
+# `quick` (third argument): phase 3 only measures prefill under load, which a decode change leaves alone.
+if not (len(sys.argv) > 3 and sys.argv[3] == "quick"):
+    decode_phase(f"phase 3: {N} agents decode 768 tokens each; a cold 40K prompt arrives after 4 s", 768, cold=4)
 stop.set()

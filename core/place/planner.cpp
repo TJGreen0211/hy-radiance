@@ -758,7 +758,6 @@ int Planner::assign_expert_tiered(Plan* p) {
                 band_room -= whole;
                 if (band_left > 0) --band_left;
                 mu.helper = true;
-                mu.movable = false;
                 mu.reason = "expert helper's band; pooled copy kept";
             }
         }

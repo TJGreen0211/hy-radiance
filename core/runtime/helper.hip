@@ -20,6 +20,8 @@ struct SendArgs {
     uint64_t*    ctr;                        /* the rank's handshake count, advanced here */
     HelperStamp* stamps;                     /* the timing ring, or null */
     uint32_t     n_seg, rows, layer, out_row, in_bytes, wide;
+    const uint32_t* mask;                    /* the layer's drop mask (rank's card), or null */
+    uint32_t     mask_words;
 };
 
 /* The rank's half of a handshake in one dispatch, one workgroup (so no completion counter is
@@ -41,6 +43,10 @@ __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
         h.layer = a.layer;
         h.in_bytes = a.in_bytes;
         h.out_row = a.out_row;
+        h.pad[0] = a.mask_words;
+        /* the layer's mask, before the header that names it (both released below) */
+        uint32_t* mw = reinterpret_cast<uint32_t*>(a.inbox + rad::kHelperMaskOff);
+        for (uint32_t w = 0; w < a.mask_words; ++w) mw[w] = a.mask[w];
         const uint4* hs = reinterpret_cast<const uint4*>(&h);
         uint4* hd = reinterpret_cast<uint4*>(a.inbox);
         for (int i = 0; i < 4; ++i) hd[i] = hs[i];
@@ -186,7 +192,8 @@ constexpr int kGrid = 32, kBlock = 256;
 
 extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
                                   int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
-                                  rad::HelperStamp* stamps, void* stream) {
+                                  rad::HelperStamp* stamps, void* stream, const uint32_t* mask,
+                                  uint32_t mask_words) {
     if (n_seg < 0 || n_seg > rad::kHelperParts || rows > (uint32_t)rad::kHelperMaxRows) return -1;
     SendArgs a{};
     a.inbox = inbox;
@@ -210,6 +217,9 @@ extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_ou
     }
     if (off > (uint64_t)rad::kHelperMaxRows * rad::kHelperInRowMax) return -1;
     a.in_bytes = (uint32_t)off;
+    if (mask_words > rad::kHelperMaskWords) return -1;
+    a.mask = mask;
+    a.mask_words = mask ? mask_words : 0u;
     a.wide = wide ? 1u : 0u;
     hipLaunchKernelGGL(hl_send, dim3(1), dim3(512), 0, (hipStream_t)stream, a);
     return hipGetLastError() == hipSuccess ? 0 : -1;
@@ -305,10 +315,44 @@ __global__ __launch_bounds__(256) void hl_prep(PrepArgs a) {
     const float* ew = reinterpret_cast<const float*>(pay + at_ids + (size_t)rows * k * 4u + (size_t)r * k * 4u);
     if (tid < k) {
         const int32_t id = ids[tid];
-        const int32_t l = id >= 0 && id < (int32_t)a.n_expert ? a.remap[(size_t)layer * a.n_expert + id] : -1;
+        int32_t l = id >= 0 && id < (int32_t)a.n_expert ? a.remap[(size_t)layer * a.n_expert + id] : -1;
+        /* With the rank's mask, only the experts the ranks dropped: a band expert resident on every
+         * rank is theirs (the mask follows residency). */
+        const uint32_t mw = h->pad[0];
+        if (l >= 0 && mw) {
+            const uint32_t* m = reinterpret_cast<const uint32_t*>(a.inbox + rad::kHelperMaskOff);
+            if ((uint32_t)id / 32u >= mw || !((m[id / 32] >> (id % 32)) & 1u)) l = -1;
+        }
         a.lid[r * k + tid] = l;
         a.lew[r * k + tid] = l >= 0 ? ew[tid] : 0.0f;
+        if (l >= 0) atomicAdd(&a.cur[5], 1u);   /* slots the helper computes (hl_early) */
     }
+}
+
+/* A handshake with no slot the helper computes (every band expert routed here is resident on the
+ * ranks): its zero partial and S_out at once, so the rank does not wait for the chain behind (which
+ * then does no work), and cur[4] tells hl_put and the last mark to stand down. One workgroup, so
+ * the zero rows are written before the mark. cur[5], the count hl_prep raised, is reset here. */
+__global__ __launch_bounds__(256) void hl_early(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes) {
+    __shared__ uint32_t go;
+    if (threadIdx.x == 0) {
+        go = cur[0] > 0u && cur[5] == 0u;
+        cur[4] = go;
+        cur[5] = 0u;
+    }
+    __syncthreads();
+    if (!go) return;
+    const uint32_t w = cur[0] * row_bytes / 16u;
+    for (uint32_t i = threadIdx.x; i < w; i += blockDim.x) reinterpret_cast<uint4*>(outbox)[i] = make_uint4(0u, 0u, 0u, 0u);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) __hip_atomic_store(s_out, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+/* The chain's last mark, unless hl_early marked already: a second 0 would release the rank's next
+ * wait. */
+__global__ void hl_mark_late(uint64_t* word, const uint32_t* cur) {
+    if (cur[4] == 0u) __hip_atomic_store(word, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 /* The partial's live rows into the rank's outbox (another card's uncached VRAM: written through this
@@ -316,6 +360,7 @@ __global__ __launch_bounds__(256) void hl_prep(PrepArgs a) {
 __global__ __launch_bounds__(256) void hl_put(const uint16_t* part, uint8_t* outbox, const uint32_t* cur,
                                              uint32_t row_bytes) {
     const uint32_t r = blockIdx.x;
+    if (cur[4]) return;   /* hl_early answered */
     if (r < cur[0]) {
         const uint4* src = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(part) + (size_t)r * row_bytes);
         uint4* dst = reinterpret_cast<uint4*>(outbox + (size_t)r * row_bytes);
@@ -333,6 +378,17 @@ extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, 
     PrepArgs a{ inbox, xq, xs, lid, lew, remap, tabs_all, tabs_cur, cur, n_layer, n_expert, n_embd,
                 s_bytes, top_k, n_tab };
     hipLaunchKernelGGL(hl_prep, dim3(rad::kHelperMaxRows + 1), dim3(256), 0, (hipStream_t)stream, a);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes, void* stream) {
+    if (row_bytes % 16u) return -1;
+    hipLaunchKernelGGL(hl_early, dim3(1), dim3(256), 0, (hipStream_t)stream, outbox, s_out, cur, row_bytes);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_hl_mark_late_launch(uint64_t* word, const uint32_t* cur, void* stream) {
+    hipLaunchKernelGGL(hl_mark_late, dim3(1), dim3(1), 0, (hipStream_t)stream, word, cur);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

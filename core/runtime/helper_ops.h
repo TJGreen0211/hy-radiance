@@ -57,15 +57,19 @@ public:
 
     /* Loads libhalo from `lib`, finds the rows, checks the geometry. Host only; no device memory. */
     int open(const std::string& lib, const HelperGeom& g);
-    /* An expert's stored form, relaid from the container's planes by the rows' hooks. Thread-safe. */
-    int relayout(const RadFile& f, int layer, int expert, HelperExpertBufs* out) const;
+    /* An expert's stored form, relaid from its planes by the rows' hooks. `unit` holds the
+     * expert's bytes as read from the container at file offset `unit_off` (`unit_bytes` long; a read,
+     * not the mapping, so the pages can be dropped behind it). Thread-safe. */
+    int relayout(const RadFile& f, int layer, int expert, const uint8_t* unit, uint64_t unit_off,
+                 uint64_t unit_bytes, HelperExpertBufs* out) const;
     /* The bytes `relayout` produces for one expert (every expert of the container has the same). */
     int expert_bytes(const RadFile& f, int layer, int expert, int64_t bytes[4]) const;
     /* After the band's experts are on the card (`ptr[l][e][4]`, device addresses, null outside the
      * band): the device tables, the remap and the arena on the helper card `dev`. */
     int build(int dev, const std::vector<std::vector<std::array<void*, 4>>>& ptr);
     /* One handshake's chain on `s` (the helper's queue), reading `inbox`, writing `outbox`. */
-    int issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max);
+    /* ... and its mark of `s_out`: early, with a zero partial, when no slot is the helper's. */
+    int issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max, uint64_t* s_out);
     void close();
     bool ready() const { return built_; }
 

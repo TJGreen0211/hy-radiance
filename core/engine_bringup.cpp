@@ -5979,8 +5979,12 @@ int Engine::build_helper_band() {
     std::vector<std::vector<uint32_t>> band(ranks_.size(),
                                             std::vector<uint32_t>((size_t)n_layer * words, 0u));
     std::vector<int64_t> count(ranks_.size(), 0);
+    band_units_.clear();
+    std::vector<std::vector<int32_t>> unit_at(ranks_.size(),
+                                              std::vector<int32_t>((size_t)n_layer * n_expert, -1));
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         const Rank& r = *ranks_[ri];
+        std::vector<int32_t>& bu_index = unit_at[ri];
         for (const MoveUnit& mu : r.plan.units) {
             if (!mu.helper) continue;
             int32_t e = -1;
@@ -5995,6 +5999,8 @@ int Engine::build_helper_band() {
             }
             band[ri][(size_t)mu.layer * words + (size_t)(e / 32)] |= 1u << (e % 32);
             ++count[ri];
+            if (ri == 0) band_units_.push_back({ mu.layer, e, std::vector<int32_t>(ranks_.size(), -1) });
+            bu_index[(size_t)mu.layer * n_expert + e] = (int32_t)(&mu - r.plan.units.data());
         }
     }
     for (size_t ri = 1; ri < ranks_.size(); ++ri)
@@ -6005,6 +6011,18 @@ int Engine::build_helper_band() {
             return RAD_E_STATE;
         }
     helper_band_units_ = count[0];
+    /* A band unit's residency saves the helper's compute, not a host read: it credits an eighth of
+     * a slot's heat, so it fills slab slots nothing hotter wants and leaves first under pressure. */
+    float bw = 0.125f;
+    if (const char* v = std::getenv("RADIANCE_HELPER_HEAT"); v && *v) bw = (float)std::atof(v);
+    for (HelperBandUnit& bu : band_units_)
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            bu.unit[ri] = unit_at[ri][(size_t)bu.layer * n_expert + bu.expert];
+            if (bu.unit[ri] >= 0) ranks_[ri]->heat.set_credit_weight(bu.unit[ri], bw);
+        }
+    hmask_words_ = words;
+    hmask_now_ = band[0];
+    hmask_dropped_ = count[0];
     int lo = INT32_MAX, hi = 0;
     for (int l = 0; l < n_layer; ++l) {
         int n = 0;
@@ -6029,6 +6047,10 @@ int Engine::build_helper_band() {
             return RAD_E_NOMEM;
         }
         helper_masks_.push_back(d);
+        hmask_pin_.push_back(rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED));
+        RadEvent ev = nullptr;
+        (void)rad_event_create(&ev);
+        hmask_ev_.push_back(ev);
         /* Through the engine's own copy path: its device memory is not HIP's to copy into. */
         void* pin = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
         RadStream st = nullptr;
@@ -6128,8 +6150,15 @@ int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
         std::atomic<int> bad{RAD_OK};
         auto work = [&]() {
             HelperExpertBufs bufs;
+            std::vector<uint8_t> raw;
             for (size_t k; (k = next.fetch_add(1)) < j && bad.load() == RAD_OK;) {
-                const int r = helper_ops_->relayout(*file_, items[k].layer, items[k].expert, &bufs);
+                /* Read, not the mapping: mapped pages cannot be dropped, and 22 GiB of them beside
+                 * the pinned pools pushed the host into swap and the cards' queues into eviction. */
+                raw.resize((size_t)items[k].bytes);
+                int r = file_->read_at(raw.data(), items[k].bytes, items[k].off);
+                if (r == RAD_OK)
+                    r = helper_ops_->relayout(*file_, items[k].layer, items[k].expert, raw.data(),
+                                              (uint64_t)items[k].off, (uint64_t)items[k].bytes, &bufs);
                 if (r != RAD_OK) {
                     RAD_ERR("--expert-helpers: relaying out layer %d expert %d failed (%s)", items[k].layer,
                             items[k].expert, rad_strerror(r));

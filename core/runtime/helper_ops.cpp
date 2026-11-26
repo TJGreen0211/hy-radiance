@@ -100,7 +100,8 @@ static std::vector<RadParam> gemm_params(bool up, const HelperGeom& g, int64_t n
 
 /* One buffer: its planes from the container, the row's layout, and with `dst` the relaid bytes. */
 static int one(const RadKernelInfo* k, const std::vector<RadParam>& p, int operand, const RadFile& f,
-               const RadFileEntry& e, const char* const* roles, RadLayout* L, std::vector<uint8_t>* dst) {
+               const RadFileEntry& e, const char* const* roles, RadLayout* L, std::vector<uint8_t>* dst,
+               const uint8_t* unit = nullptr, uint64_t unit_off = 0, uint64_t unit_bytes = 0) {
     const RadEncoding& enc = f.encoding(e);
     int sel[RAD_ENC_MAX_PLANES];
     RadTensor pt[RAD_ENC_MAX_PLANES];
@@ -117,7 +118,12 @@ static int one(const RadKernelInfo* k, const std::vector<RadParam>& p, int opera
         t.shape[1] = c;
         t.stride[0] = c;
         t.stride[1] = 1;
-        t.data = dst ? const_cast<uint8_t*>(f.data(f.plane(e, at))) : nullptr;
+        if (dst) {
+            const RadFilePlane& pl = f.plane(e, at);
+            if (!unit || pl.offset < unit_off || pl.offset + pl.bytes > unit_off + unit_bytes)
+                return RAD_E_SHAPE;
+            t.data = const_cast<uint8_t*>(unit + (pl.offset - unit_off));
+        }
         sel[n] = at;
         pt[n++] = t;
     }
@@ -161,14 +167,15 @@ int HelperOps::expert_bytes(const RadFile& f, int layer, int expert, int64_t byt
     return RAD_OK;
 }
 
-int HelperOps::relayout(const RadFile& f, int layer, int expert, HelperExpertBufs* out) const {
+int HelperOps::relayout(const RadFile& f, int layer, int expert, const uint8_t* unit, uint64_t unit_off,
+                        uint64_t unit_bytes, HelperExpertBufs* out) const {
     for (int b = 0; b < 4; ++b) {
         const bool up = b < 2;
         const RadFileEntry* e = entry_of(f, layer, expert, up ? 0 : 1);
         if (!e) return RAD_E_NOTFOUND;
         RadLayout L;
         const int rc = one(up ? k_gu_ : k_dn_, gemm_params(up, g_, g_.n_expert), 2 + (b & 1), f, *e,
-                           kRoles[b], &L, &out->b[b]);
+                           kRoles[b], &L, &out->b[b], unit, unit_off, unit_bytes);
         if (rc != RAD_OK) return rc;
         if (L.dtype != dt_[b]) return RAD_E_DTYPE;
     }
@@ -321,13 +328,14 @@ int HelperOps::launch(Row& r, RadStream s, const char* what) {
     return rc;
 }
 
-int HelperOps::issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max) {
+int HelperOps::issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max, uint64_t* s_out) {
     if (!built_) return RAD_E_STATE;
     const int half = (hmax_ + 1) / 2;
     if (rad_hl_prep_launch(inbox, xq_, xs_, lid_, lew_, remap_, tabs_all_, tabs_cur_, cur_rows_,
                            (uint32_t)g_.n_layer, (uint32_t)g_.n_expert, (uint32_t)g_.n_embd,
                            (uint32_t)(g_.n_embd / 128 * 4), (uint32_t)g_.top_k, (uint32_t)half, s) < 0)
         return RAD_E_DEVICE;
+    if (rad_hl_early_launch(outbox, s_out, cur_rows_, (uint32_t)(g_.n_embd * 2), s) < 0) return RAD_E_DEVICE;
     RAD_TRY(launch(sort_, s, "the sort"));
     RAD_TRY(launch(gu_, s, "gate_up"));
     RAD_TRY(launch(sw_, s, "swiglu"));
@@ -336,6 +344,7 @@ int HelperOps::issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_
     RAD_TRY(launch(ga_, s, "the gather"));
     if (rad_hl_put_launch(part_, outbox, cur_rows_, (uint32_t)(g_.n_embd * 2), out_row_max, s) < 0)
         return RAD_E_DEVICE;
+    if (rad_hl_mark_late_launch(s_out, cur_rows_, s) < 0) return RAD_E_DEVICE;
     return RAD_OK;
 }
 

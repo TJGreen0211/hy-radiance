@@ -32,7 +32,7 @@ namespace rad {
 
 namespace {
 
-constexpr int64_t kInboxBytes  = (int64_t)sizeof(HelperHdr) + kHelperMaxRows * kHelperInRowMax;
+constexpr int64_t kInboxBytes  = kHelperMaskOff + 4 * kHelperMaskWords;
 constexpr int64_t kOutboxBytes = kHelperMaxRows * kHelperOutRowMax;
 constexpr int64_t kStampBytes  = (int64_t)sizeof(HelperStamp) * kHelperRing;
 constexpr int64_t kStageBytes  = 2 * (int64_t)sizeof(HelperCount) + 64 + kStampBytes;
@@ -197,10 +197,12 @@ void HelperLink::helper_main() {
             const uint64_t delay = o_.stress && rng() % 8u == 0 ? ticks_us * (rng() % 200u) : 0;
             rc = rad_stream_wait_value(hs_, s_in_, 0, ~0ull, RAD_WAIT_EQ);
             if (rc >= 0) rc = rad_hl_rearm_launch(s_in_, s_in_ + 1, hs_);
-            if (rc >= 0)
-                rc = computes() ? o_.ops->issue(hs_, inbox_, outbox_, (uint32_t)kHelperOutRowMax)
-                                : rad_hl_standin_launch(inbox_, outbox_, n, delay, helper_cnt_, hs_);
-            if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 0, hs_);
+            if (rc >= 0 && computes()) {
+                rc = o_.ops->issue(hs_, inbox_, outbox_, (uint32_t)kHelperOutRowMax, s_out_);   /* marks S_out */
+            } else if (rc >= 0) {
+                rc = rad_hl_standin_launch(inbox_, outbox_, n, delay, helper_cnt_, hs_);
+                if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 0, hs_);
+            }
         }
         if (rc >= 0) rc = rad_event_record(ev[head % ev.size()], hs_);
         ++head;
@@ -222,7 +224,8 @@ void HelperLink::helper_main() {
     for (RadEvent e : ev) if (e) rad_event_destroy(e);
 }
 
-int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row) {
+int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row,
+                     const uint32_t* mask, uint32_t mask_words) {
     if (!open_ || rows <= 0 || rows > kHelperMaxRows || out_row <= 0 || out_row > kHelperOutRowMax ||
         out_row % 16 || n_seg <= 0 || n_seg > kHelperParts)
         return RAD_OK;
@@ -241,7 +244,7 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
         cs = side_;
     }
     if (rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
-                           o_.timing ? stamps_ : nullptr, cs) < 0) {
+                           o_.timing ? stamps_ : nullptr, cs, mask, mask_words) < 0) {
         RAD_ERR("expert helper %d: the copy-out of handshake %llu could not be issued", o_.index,
                 (unsigned long long)n);
         return RAD_E_DEVICE;

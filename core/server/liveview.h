@@ -70,6 +70,7 @@ struct ExpertPlane {
     /* The expert helpers' band (E-01 D7): units whose whole expert a helper card holds. They are
      * also counted under their plan tier (pinned: the rank keeps its copy, D12). */
     int64_t              helper_units = 0;
+    int64_t              helper_dropped = 0;   /* of them, the ones the helper computes now (not resident on every rank) */
     std::vector<int32_t> layer_helper;
     /* Per layer, cumulative: routed experts and of them read in place across the link (rank 0's
      * heat engine, weighted like `routed`). */

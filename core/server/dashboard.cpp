@@ -529,6 +529,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["layer_resident"] = s.experts.layer_resident;
             if (s.experts.helper_units > 0) {
                 e["helper_units"] = s.experts.helper_units;
+                e["helper_dropped"] = s.experts.helper_dropped;
                 e["layer_helper"] = s.experts.layer_helper;
             }
             e["layer_routed"]   = s.experts.layer_routed;
