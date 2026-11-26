@@ -5963,8 +5963,49 @@ int Engine::open_helpers() {
         }
         r.ctx.helper_attach(link.get());
         helpers_.push_back(std::move(link));
+        /* E-01f: the tall link beside it, for prefill passes (helper.h), on its own chain. */
+        if (helper_ops_tall_ && helper_ops_tall_->ready()) {
+            HelperLink::Opts t = o;
+            t.max_rows = kHelperTallRows;
+            t.in_row_max = kHelperTallInRow;
+            t.out_row_max = kHelperTallOutRow;
+            t.keepalive = false;   /* the decode link's keeps the card's link awake */
+            t.probe = false;
+            t.ops = helper_ops_tall_.get();
+            auto tl = std::make_unique<HelperLink>();
+            if (const int rc = tl->open(t); rc < 0) {
+                RAD_ERR("--expert-helpers: helper %zu's prefill link could not be brought up", h);
+                return rc;
+            }
+            r.ctx.helper_attach_tall(tl.get());
+            helpers_.push_back(std::move(tl));
+            tall_links_ = true;
+        }
     }
     (void)rad_dev_set(ranks_[0]->device);
+    /* Prefill passes drop the band on every rank, and the prefill stager leaves the dropped units
+     * on the host: with the tall link the helper computes them; with RADIANCE_HELPER_PREFILL=drop
+     * nothing does (a timing bound). */
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    const bool drop = pv && !std::strcmp(pv, "drop");
+    if ((tall_links_ || drop) && helper_band_units_ > 0) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            Rank& r = *ranks_[ri];
+            r.ctx.helper_tall(drop ? 1 : 2, kHelperTallRows);
+            if (ri < hband_bits_.size()) r.stager.set_skip(drop ? &hmask_now_ : &hmask_tall_, hband_bits_[ri]);
+        }
+        if (drop)
+            RAD_WARN("expert helpers: RADIANCE_HELPER_PREFILL=drop: prefill passes drop the band and "
+                     "nothing computes it (a timing bound; the output is wrong)");
+        else
+            decide("expert helpers on prefill", fmt("passes of up to %d rows on lane 0; %lld of the band's experts "
+                                                    "(its coldest by the container's profile)", kHelperTallRows,
+                                                    (long long)std::accumulate(tall_bits_.begin(), tall_bits_.end(), 0LL,
+                                                        [](long long a, uint32_t w) { return a + __builtin_popcount(w); })),
+                   "the band's experts on prefill passes go to the helper's second link, and the prefill "
+                   "stager leaves them on the host (E-01f)");
+    }
+    hband_bits_.clear();
     return RAD_OK;
 }
 
@@ -6022,6 +6063,42 @@ int Engine::build_helper_band() {
         }
     hmask_words_ = words;
     hmask_now_ = band[0];
+    /* E-01f: the share of each layer's band the helper takes on prefill passes, its coldest by the
+     * container's (prefill-heavy) profile: a pooled expert costs the ranks its staging whatever its
+     * rows, and the helper least where it has few rows (its GEMM decodes an expert's weights once a
+     * 64-row run). RADIANCE_HELPER_TALL_SHARE, 1 by default: all of it. */
+    double share = 1.0;
+    if (const char* v = std::getenv("RADIANCE_HELPER_TALL_SHARE"); v && *v) share = std::atof(v);
+    share = std::min(1.0, std::max(0.0, share));
+    tall_bits_.assign(band[0].size(), 0u);
+    {
+        std::vector<std::vector<std::pair<float, int>>> by_layer((size_t)n_layer);
+        for (const HelperBandUnit& bu : band_units_) {
+            const int32_t u = unit_at[0][(size_t)bu.layer * n_expert + bu.expert];
+            by_layer[(size_t)bu.layer].push_back({ u >= 0 ? ranks_[0]->plan.units[(size_t)u].profile_share : 0.0f,
+                                                   bu.expert });
+        }
+        for (int l = 0; l < n_layer; ++l) {
+            auto& v = by_layer[(size_t)l];
+            std::sort(v.begin(), v.end());
+            const size_t take = (size_t)(share * (double)v.size() + 0.5);
+            for (size_t i = 0; i < take && i < v.size(); ++i)
+                tall_bits_[(size_t)l * words + (size_t)(v[i].second / 32)] |= 1u << (v[i].second % 32);
+        }
+    }
+    hmask_tall_.resize(band[0].size());
+    for (size_t i = 0; i < band[0].size(); ++i) hmask_tall_[i] = band[0][i] & tall_bits_[i];
+    /* Each rank's band units as bits of the mask, for the prefill stager's skip (E-01f). */
+    hband_bits_.assign(ranks_.size(), {});
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        std::vector<int32_t>& bit = hband_bits_[ri];
+        bit.assign(ranks_[ri]->plan.units.size(), -1);
+        for (int l = 0; l < n_layer; ++l)
+            for (int e = 0; e < n_expert; ++e) {
+                const int32_t u = unit_at[ri][(size_t)l * n_expert + e];
+                if (u >= 0) bit[(size_t)u] = l * words * 32 + e;
+            }
+    }
     hmask_dropped_ = count[0];
     int lo = INT32_MAX, hi = 0;
     for (int l = 0; l < n_layer; ++l) {
@@ -6036,7 +6113,8 @@ int Engine::build_helper_band() {
            "the pooled experts ranked right after the ranks' static residents; the ranks drop them "
            "on the passes the link serves (decode, lane 0, <= 64 rows) and keep their pooled copies");
     if (count[0] == 0) return RAD_OK;
-    const int64_t bytes = (int64_t)n_layer * words * 4;
+    /* Two masks a rank, one buffer: the band (decode's), then its prefill share (E-01f). */
+    const int64_t bytes = 2 * (int64_t)n_layer * words * 4;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
         RAD_TRY(rad_dev_set(r.device));
@@ -6056,7 +6134,8 @@ int Engine::build_helper_band() {
         RadStream st = nullptr;
         int rc = pin && rad_stream_create(&st, 0) == RAD_OK ? RAD_OK : RAD_E_NOMEM;
         if (rc == RAD_OK) {
-            std::memcpy(pin, band[0].data(), (size_t)bytes);
+            std::memcpy(pin, band[0].data(), (size_t)bytes / 2);
+            std::memcpy((uint8_t*)pin + bytes / 2, hmask_tall_.data(), (size_t)bytes / 2);
             rc = rad_memcpy_async(d, pin, bytes, st);
             if (rc == RAD_OK) rc = rad_stream_sync(st);
         }
@@ -6207,8 +6286,30 @@ int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
            fmt("n_embd %d, ff %d, top_k %d, SwiGLU limit %g", geo.n_embd, geo.ff, geo.top_k, geo.limit));
     if (const char* v = std::getenv("RADIANCE_HELPER_STANDIN"); v && *v && std::strcmp(v, "0")) return RAD_OK;
     rc = helper_ops_->build(dev, ptr);
-    if (rc < 0) RAD_ERR("--expert-helpers: the helper's ops could not be set up (%s)", rad_strerror(rc));
-    return rc;
+    if (rc < 0) {
+        RAD_ERR("--expert-helpers: the helper's ops could not be set up (%s)", rad_strerror(rc));
+        return rc;
+    }
+    /* E-01f: a second chain on the same band, at prefill's rows, for the tall link. On by default;
+     * RADIANCE_HELPER_PREFILL=0 serves decode only, =drop is the timing bound (open_helpers).
+     * Without room for its buffers the helper serves decode only. */
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    if (!pv || !*pv || (std::strcmp(pv, "0") && std::strcmp(pv, "drop"))) {
+        HelperGeom tg = geo;
+        tg.rows = kHelperTallRows;
+        tg.in_row_max = kHelperTallInRow;
+        helper_ops_tall_ = std::make_unique<HelperOps>();
+        int trc = helper_ops_tall_->open(rad_home_file(cfg_.radiance_home, "kernels/libhalo.so"), tg);
+        int64_t tb[4] = {};
+        if (trc >= 0) trc = helper_ops_tall_->expert_bytes(*file_, items[0].layer, items[0].expert, tb);
+        if (trc >= 0) trc = helper_ops_tall_->build(dev, ptr);
+        if (trc < 0) {
+            RAD_WARN("--expert-helpers: the helper's prefill chain (%d rows) could not be set up (%s); it "
+                     "serves decode only", kHelperTallRows, rad_strerror(trc));
+            helper_ops_tall_.reset();
+        }
+    }
+    return RAD_OK;
 }
 
 }  /* namespace rad */

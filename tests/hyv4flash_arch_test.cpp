@@ -1901,6 +1901,49 @@ TEST(the_routing_sort_takes_the_helpers_drop_mask) {
     }
 }
 
+/* E-01f: a prefill pass the tall link serves takes the same drop mask in its sort as a decode pass,
+ * and the helper's partial as its quantising gather's addend (operand 6), at every routed layer. */
+void int8_trunk_encs(RadBuilder* b);
+TEST(a_prefill_pass_takes_the_helpers_mask_and_partial) {
+    static uint32_t words[16] = {};
+    static uint16_t part[64 * 4096] = {};
+    /* the quantising gather (K-19): int8 trunk, a latent of 256, sixteen slots */
+    Declared d(int8_trunk_encs, 1, 0, false, 128, 256, 16, 16);
+    REQUIRE_EQ(d.rc, RAD_OK);
+    fake_helper_mask = words;
+    fake_helper_partial = part;
+    fake_helper_mask_rows = 4096;   /* the tall link's rows */
+    auto k = kit(d.b, {}, { 40 }, 0);
+    k->b.positions_h = k->pos.data();
+    auto v = run_passes(d.b, hyv4flash::step, { k.get() }, 0, 1);
+    int sorts = 0, masked = 0, gathers = 0, added = 0;
+    for (const auto& cx : v) {
+        if (!cx->step_fail.empty()) fprintf(stderr, "step failed: %s\n", cx->step_fail.c_str());
+        CHECK(cx->step_fail.empty());
+        for (const auto& i : cx->issues) {
+            const RecOp* o = d.b.op_of(i.op);
+            if (!o) continue;
+            if (o->op == "moe_scatter_inv" || o->op == "router_sigmoid_topk_scatter") {
+                ++sorts;
+                const RadOperand& m = i.opd.back();
+                masked += m.kind == RAD_OPK_RAW && m.raw == words;
+            }
+            if (o->op.rfind("moe_gather_inv", 0) == 0) {
+                ++gathers;
+                added += i.opd.size() > 6 && i.opd[6].kind == RAD_OPK_RAW && i.opd[6].raw == part &&
+                         i.opd[6].dtype == RAD_BF16 && i.opd[6].rows == 40;
+            }
+        }
+    }
+    CHECK(sorts > 0);
+    CHECK_EQ(masked, sorts);
+    CHECK(gathers > 0);
+    CHECK_EQ(added, gathers);
+    fake_helper_mask = nullptr;
+    fake_helper_partial = nullptr;
+    fake_helper_mask_rows = 64;
+}
+
 /* Trunk linears a recipe made int8 (rotated or not) or the u5 trellis read int8 codes from their
  * input's bf16 plane; the others stay bf16 GEMMs, and an int8 lm_head is read by logits_gemm at its
  * codes' dtype. Linears of one input and one code form share one quantiser (Lin::feed: q_a with

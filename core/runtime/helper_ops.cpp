@@ -48,7 +48,7 @@ const char* const kRoles[4][3] = {
 int HelperOps::open(const std::string& lib, const HelperGeom& g) {
     g_ = g;
     if (g.n_layer <= 0 || g.n_expert <= 0 || g.n_expert > 512 || g.n_embd % 256 || g.ff % 128 ||
-        g.top_k != 16 || !(g.limit > 0)) {
+        g.top_k != 16 || !(g.limit > 0) || g.rows < 1 || g.rows > kHelperTallRows) {
         RAD_ERR("expert helper ops: Hy4's routed arm is the shape served (n_embd %d, ff %d, top_k %d, "
                 "limit %g)", g.n_embd, g.ff, g.top_k, g.limit);
         return RAD_E_SHAPE;
@@ -92,10 +92,12 @@ int HelperOps::open(const std::string& lib, const HelperGeom& g) {
 /* The GEMM's parameters, as the rank declares them (rad_block_moe_fp8.h) at whole experts. */
 static std::vector<RadParam> gemm_params(bool up, const HelperGeom& g, int64_t n_expert) {
     const int64_t N = up ? 2 * g.ff : g.n_embd, K = up ? g.n_embd : g.ff;
-    return { pi("M", kHelperMaxRows), pi("N", N), pi("K", K), pi("n_expert", n_expert),
+    return { pi("M", g.rows), pi("N", N), pi("K", K), pi("n_expert", n_expert),
              pi("top_k", g.top_k), pi("group", 128), ps("a_order", up ? "token" : "sorted"),
              ps("dtype", up ? "i8a8h" : "w4nl64a8i8h"), pi("N_odd", N), pi("K_odd", K),
-             pi("parts", up ? 2 : 1), pi("a_group", 128) };
+             pi("parts", up ? 2 : 1), pi("a_group", 128),
+             /* the chain's gather never reads a dropped slot's row: libhalo leaves them unwritten */
+             pi("zero_tail", 0) };
 }
 
 /* One buffer: its planes from the container, the row's layout, and with `dst` the relaid bytes. */
@@ -219,7 +221,7 @@ int HelperOps::build(int dev, const std::vector<std::vector<std::array<void*, 4>
             ++j;
         }
     }
-    const int64_t R = kHelperMaxRows, T = R * g_.top_k, D = g_.n_embd, F = g_.ff;
+    const int64_t R = g_.rows, T = R * g_.top_k, D = g_.n_embd, F = g_.ff;
     auto alloc = [&](int64_t bytes) -> void* {
         void* p = rad_dev_alloc(std::max<int64_t>(bytes, 256), RAD_MEM_DEVICE);
         if (p) allocs_.push_back(p);
@@ -268,12 +270,63 @@ int HelperOps::build(int dev, const std::vector<std::vector<std::array<void*, 4>
     if (pin) rad_dev_free(pin, RAD_MEM_HOST_PINNED);
     if (rc != RAD_OK) return rc;
     RAD_TRY(setup_rows());
+    if (const char* v = std::getenv("RADIANCE_HELPER_OPSTAMP"); v && *v == '1') {
+        ticks_ = (uint64_t*)alloc((8 + 1024 * (kTicks + 2)) * 8);
+        RadStream t = nullptr;
+        if (ticks_ && rad_stream_create(&t, 0) == RAD_OK) {
+            (void)rad_memset_async(ticks_, 0, (8 + 1024 * (kTicks + 2)) * 8, t);
+            (void)rad_stream_sync(t);
+            rad_stream_destroy(t);
+        }
+    }
     built_ = true;
     return RAD_OK;
 }
 
+std::string HelperOps::stage_report() {
+    if (!ticks_) return "";
+    const int64_t n = 8 + 1024 * (kTicks + 2);
+    std::vector<uint64_t> h((size_t)n);
+    void* pin = rad_dev_alloc(n * 8, RAD_MEM_HOST_PINNED);
+    RadStream t = nullptr;
+    if (!pin || rad_stream_create(&t, 0) != RAD_OK) return "stage stamps unreadable";
+    int rc = rad_memcpy_async(pin, ticks_, n * 8, t);
+    if (rc == RAD_OK) rc = rad_stream_sync(t);
+    rad_stream_destroy(t);
+    std::memcpy(h.data(), pin, (size_t)n * 8);
+    rad_dev_free(pin, RAD_MEM_HOST_PINNED);
+    if (rc != RAD_OK) return "stage stamps unreadable";
+    static const char* names[kTicks - 1] = { "prep", "sort", "gate_up", "swiglu", "quant", "down", "gather", "put" };
+    std::vector<std::vector<double>> d(kTicks - 1);
+    std::vector<double> rows, slots;
+    const double us = 1000.0 / std::max(1, rad_hl_clock_khz(dev_));
+    for (int i = 0; i < 1024; ++i) {
+        const uint64_t* e = &h[(size_t)(8 + i * (kTicks + 2))];
+        bool ok = e[0] != 0;
+        for (int k = 1; k < kTicks && ok; ++k) ok = e[k] >= e[k - 1];
+        if (!ok || e[kTicks] == 0) continue;
+        for (int k = 1; k < kTicks; ++k) d[(size_t)k - 1].push_back((double)(e[k] - e[k - 1]) * us);
+        rows.push_back((double)e[kTicks]);
+        slots.push_back((double)e[kTicks + 1]);
+    }
+    auto med = [](std::vector<double> v) {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::string s = fmt("chain stages over %zu handshakes (p50): rows %.0f, the helper's slots %.0f", rows.size(),
+                        med(rows), med(slots));
+    double tot = 0.0;
+    for (int k = 0; k < kTicks - 1; ++k) {
+        const double m = med(d[(size_t)k]);
+        tot += m;
+        s += fmt("; %s %.1f us", names[k], m);
+    }
+    return s + fmt("; sum %.1f us", tot);
+}
+
 int HelperOps::setup_rows() {
-    const int64_t R = kHelperMaxRows, k = g_.top_k, T = R * k, D = g_.n_embd, F = g_.ff;
+    const int64_t R = g_.rows, k = g_.top_k, T = R * k, D = g_.n_embd, F = g_.ff;
     const int64_t he = (hmax_ + 1) / 2, ho = hmax_ / 2, half = he;
     void** tc = tabs_cur_;
     sort_ = Row{ k_sort_, { pi("M", R), pi("n_expert", hmax_), pi("top_k", k) },
@@ -285,8 +338,12 @@ int HelperOps::setup_rows() {
                  mk(sorted_, RAD_I32, { T }), mk(eoff_, RAD_I32, { hmax_ + 1 }),
                  wtab(tc + 2 * half, dt_[0], ho, 2 * F, D), wtab(tc + 3 * half, dt_[1], ho, 2 * F, D / 128),
                  mk(egu_, RAD_BF16, { T, 2 * F }) } };
-    sw_ = Row{ k_sw_, { pi("M", T), pi("n", F), pf("limit", g_.limit), ps("dtype", "bf16") },
-               { mk(egu_, RAD_BF16, { T, 2 * F }), mk(eff_, RAD_BF16, { T, F }) } };
+    sw_.clear();
+    for (int64_t r0 = 0; r0 < T; r0 += 32768) {
+        const int64_t m = std::min<int64_t>(32768, T - r0);
+        sw_.push_back(Row{ k_sw_, { pi("M", m), pi("n", F), pf("limit", g_.limit), ps("dtype", "bf16") },
+                           { mk(egu_ + r0 * 2 * F, RAD_BF16, { m, 2 * F }), mk(eff_ + r0 * F, RAD_BF16, { m, F }) } });
+    }
     q_ = Row{ k_q_, { pi("M", T), pi("n", F), pi("group", 128), ps("dtype", "bf16") },
               { mk(eff_, RAD_BF16, { T, F }), mk(effq_, RAD_I8, { T, F }), mk(effs_, RAD_F32, { T, F / 128 }) } };
     dn_ = Row{ k_dn_, gemm_params(false, g_, hmax_),
@@ -298,7 +355,9 @@ int HelperOps::setup_rows() {
     ga_ = Row{ k_ga_, { pi("M", R), pi("n", D), pi("top_k", k), ps("dtype", "bf16") },
                { mk(edn_, RAD_BF16, { T, D }), mk(lew_, RAD_F32, { R, k }), mk(inv_, RAD_I32, { T }),
                  mk(nullptr, RAD_BF16, { R, D }), mk(nullptr, RAD_BF16, { R, 1 }), mk(part_, RAD_BF16, { R, D }) } };
-    for (Row* r : { &sort_, &gu_, &sw_, &q_, &dn_, &ga_ }) {
+    std::vector<Row*> all = { &sort_, &gu_, &q_, &dn_, &ga_ };
+    for (Row& r : sw_) all.push_back(&r);
+    for (Row* r : all) {
         if (!r->k->scratch) continue;
         RadArgs a{};
         a.t = r->t.data(); a.n_t = (int)r->t.size(); a.p = r->p.data(); a.n_p = (int)r->p.size(); a.world_size = 1;
@@ -331,18 +390,36 @@ int HelperOps::launch(Row& r, RadStream s, const char* what) {
 int HelperOps::issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max, uint64_t* s_out) {
     if (!built_) return RAD_E_STATE;
     const int half = (hmax_ + 1) / 2;
+    auto tick = [&](uint32_t k) { return !ticks_ || rad_hl_tick_launch(ticks_, k, kTicks, cur_rows_, s) >= 0; };
+    if (!tick(0)) return RAD_E_DEVICE;
     if (rad_hl_prep_launch(inbox, xq_, xs_, lid_, lew_, remap_, tabs_all_, tabs_cur_, cur_rows_,
                            (uint32_t)g_.n_layer, (uint32_t)g_.n_expert, (uint32_t)g_.n_embd,
-                           (uint32_t)(g_.n_embd / 128 * 4), (uint32_t)g_.top_k, (uint32_t)half, s) < 0)
+                           (uint32_t)(g_.n_embd / 128 * 4), (uint32_t)g_.top_k, (uint32_t)half,
+                           (uint32_t)g_.rows, (uint32_t)g_.in_row_max, s) < 0 || !tick(1))
         return RAD_E_DEVICE;
-    if (rad_hl_early_launch(outbox, s_out, cur_rows_, (uint32_t)(g_.n_embd * 2), s) < 0) return RAD_E_DEVICE;
+    if (rad_hl_early_launch(outbox, s_out, cur_rows_, (uint32_t)(g_.n_embd * 2),
+                            g_.rows <= kHelperMaxRows ? 1u : 0u, s) < 0)
+        return RAD_E_DEVICE;
     RAD_TRY(launch(sort_, s, "the sort"));
+    if (!tick(2)) return RAD_E_DEVICE;
     RAD_TRY(launch(gu_, s, "gate_up"));
-    RAD_TRY(launch(sw_, s, "swiglu"));
+    if (!tick(3)) return RAD_E_DEVICE;
+    /* The tall chain's SwiGLU over the live slots only (helper.hip); decode's is libhalo's row. */
+    if (g_.rows > kHelperMaxRows) {
+        if (rad_hl_swiglu_launch(egu_, eff_, eoff_ + hmax_, (uint32_t)g_.ff, (float)g_.limit, s) < 0)
+            return RAD_E_DEVICE;
+    } else {
+        for (Row& r : sw_) RAD_TRY(launch(r, s, "swiglu"));
+    }
+    if (!tick(4)) return RAD_E_DEVICE;
     RAD_TRY(launch(q_, s, "the quantiser"));
+    if (!tick(5)) return RAD_E_DEVICE;
     RAD_TRY(launch(dn_, s, "down"));
+    if (!tick(6)) return RAD_E_DEVICE;
     RAD_TRY(launch(ga_, s, "the gather"));
-    if (rad_hl_put_launch(part_, outbox, cur_rows_, (uint32_t)(g_.n_embd * 2), out_row_max, s) < 0)
+    if (!tick(7)) return RAD_E_DEVICE;
+    if (rad_hl_put_launch(part_, outbox, cur_rows_, (uint32_t)(g_.n_embd * 2), out_row_max, (uint32_t)g_.rows, s) < 0 ||
+        !tick(8))
         return RAD_E_DEVICE;
     if (rad_hl_mark_late_launch(s_out, cur_rows_, s) < 0) return RAD_E_DEVICE;
     return RAD_OK;

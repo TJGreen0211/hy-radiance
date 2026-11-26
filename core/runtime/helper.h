@@ -48,8 +48,10 @@
  * (a sleeping kernel on the helper that reads host memory every few microseconds), which takes the
  * wake out of the round trip; with both, K = 1 is within +3 % of K = 0 at c1-c8 and 5 x 100K.
  *
- * Passes taller than kHelperMaxRows rows skip the link (E-01f is the prefill path), as does any pass
- * on a rank that is not paired with a helper. */
+ * Passes taller than kHelperMaxRows rows skip this link, as does any pass on a rank that is not
+ * paired with a helper. E-01f adds a second link beside it for those (Opts::max_rows, the "tall"
+ * link): the same protocol and kernels at up to kHelperTallRows rows, with a chain of its own on its
+ * own helper queue, so a decode handshake never waits behind a prefill one or pays its launches. */
 #pragma once
 #include "rad_device.h"
 #include "helper_ops.h"
@@ -69,8 +71,14 @@ constexpr int64_t kHelperOutRowMax = 8192;    /* partial bytes a row; Hy4's f32 
 constexpr int     kHelperRing      = 8192;    /* timing samples kept */
 /* The inbox's mask words (the experts the ranks dropped at this layer, which the helper computes):
  * at a fixed offset past the largest payload, `HelperHdr::pad[0]` of them. */
-constexpr int64_t  kHelperMaskOff   = 64 + (int64_t)kHelperMaxRows * kHelperInRowMax;
+constexpr int64_t helper_mask_off(int64_t max_rows, int64_t in_row_max) { return 64 + max_rows * in_row_max; }
+constexpr int64_t  kHelperMaskOff   = helper_mask_off(kHelperMaxRows, kHelperInRowMax);
 constexpr uint32_t kHelperMaskWords = 16;
+/* The tall link (E-01f): a prefill pass, up to a 4,096-token chunk; its rows are Hy4's exactly
+ * (1,712 bytes in, a 3,072-byte bf16 partial back) rounded up, so its boxes stay 8 and 12 MiB. */
+constexpr int     kHelperTallRows     = 4096;
+constexpr int64_t kHelperTallInRow    = 2048;
+constexpr int64_t kHelperTallOutRow   = 3072;
 
 /* The inbox's first 64 bytes. */
 struct HelperHdr {
@@ -111,6 +119,11 @@ public:
         bool timing = false;     /* stamps around the rank's wait */
         bool keepalive = false;  /* keep the helper's link out of its idle power state (ASPM L1) */
         bool side = true;        /* the copy-out on a stream of its own (else on the rank's queue) */
+        /* The passes the link serves and its rows' widths: decode's by default; the tall link's
+         * (kHelperTall*) need the real op. */
+        int     max_rows    = kHelperMaxRows;
+        int64_t in_row_max  = kHelperInRowMax;
+        int64_t out_row_max = kHelperOutRowMax;
         /* The helper's real op (helper_ops.h), ready before open; null runs the stand-in. */
         class HelperOps* ops = nullptr;
     };
@@ -129,6 +142,7 @@ public:
     bool computes() const;
     const void* partial() const { return outbox_; }
     int  rank() const { return o_.rank; }
+    int  max_rows() const { return o_.max_rows; }
     const Opts& opts() const { return o_; }
 
     /* The rank's thread, on stream `s` of the rank's card. send copies `n_seg` parts of `rows` rows
@@ -166,6 +180,7 @@ private:
      * card's count, ctr_, is the true one). Read by report() on the helper's thread. */
     std::atomic<uint64_t> n_rank_{0};
     bool     pending_ = false;
+    int64_t  inbox_bytes_ = 0, outbox_bytes_ = 0;
     int64_t  pend_rows_ = 0, pend_out_ = 0;
     uint32_t rng_rank_ = 0x9E3779B9u;
 
@@ -193,7 +208,8 @@ private:
 /* The rank's half of a handshake in one dispatch: the copy-out, then mark S_in (`s_out` unused). */
 extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
                                   int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
-                                  rad::HelperStamp* stamps, void* stream, const uint32_t* mask = nullptr, uint32_t mask_words = 0);
+                                  rad::HelperStamp* stamps, void* stream, const uint32_t* mask, uint32_t mask_words,
+                                  uint32_t max_rows, uint32_t in_row_max);
 extern "C" int rad_hl_mark_launch(uint64_t* word, uint64_t v, void* stream);
 /* The helper's re-arm of S_in: stores 1 unless the stop word is set, so a closing link's queued
  * waits all pass. */
@@ -213,8 +229,16 @@ extern "C" int rad_hl_keepalive_launch(const uint32_t* host_word, uint32_t us, v
 extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, int32_t* lid, float* lew,
                                   const int32_t* remap, void* const* tabs_all, void** tabs_cur,
                                   uint32_t* cur, uint32_t n_layer, uint32_t n_expert, uint32_t n_embd,
-                                  uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, void* stream);
-extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes, void* stream);
+                                  uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, uint32_t max_rows,
+                                  uint32_t in_row_max, void* stream);
+/* `allow` 0 (the tall chain): no early answer, since one workgroup zeroing megabytes is slower than
+ * the chain's own zero partial. */
+/* SwiGLU over the first *live rows of gate_up [*, 2n] into y [*, n] (the tall chain's; helper.hip). */
+extern "C" int rad_hl_swiglu_launch(const uint16_t* gu, uint16_t* y, const int32_t* live, uint32_t n, float limit,
+                                    void* stream);
+extern "C" int rad_hl_tick_launch(uint64_t* ring, uint32_t slot, uint32_t n_slots, const uint32_t* cur, void* stream);
+extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes,
+                                   uint32_t allow, void* stream);
 extern "C" int rad_hl_mark_late_launch(uint64_t* word, const uint32_t* cur, void* stream);
 extern "C" int rad_hl_put_launch(const uint16_t* part, uint8_t* outbox, const uint32_t* cur, uint32_t row_bytes,
-                                 uint32_t out_row_max, void* stream);
+                                 uint32_t out_row_max, uint32_t max_rows, void* stream);

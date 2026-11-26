@@ -365,6 +365,8 @@ public:
      * they issue is fixed for a pass, so a recorded pass records it like any dispatch and play
      * replays it; no host step. No-ops where nothing is attached. */
     void helper_attach(HelperLink* l) { helper_ = l; }
+    /* E-01f's tall link, paired with the same helper: passes over kHelperMaxRows rows. */
+    void helper_attach_tall(HelperLink* l) { helper_tall_ = l; }
     HelperLink* helper() const { return helper_; }
     int  helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row);
     int  helper_recv(int layer);
@@ -375,11 +377,16 @@ public:
     void helper_band(const uint32_t* dev, int n_layer, int words) {
         hband_ = dev; hband_layers_ = n_layer; hband_words_ = words;
     }
+    /* E-01f: passes taller than the decode link serves drop the band too. 0 off; 1 every pass on
+     * either lane, which nothing computes (a timing bound, RADIANCE_HELPER_PREFILL=drop); 2 lane 0's
+     * passes of up to `rows` rows, which the tall link serves. Set on every rank alike. */
+    void helper_tall(int mode, int64_t rows = 0) { htall_ = mode; htall_rows_ = rows; }
+    int  helper_tall() const { return htall_; }
     const void* helper_mask(int layer, int64_t rows) const;
     const void* helper_partial(int layer, int64_t rows) const;
     /* Routed-layer issues while a band is set: masked, and kept whole because the pass was taller
      * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
-    struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0; };
+    struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0, tall_masked = 0; };
     HelperMaskStats helper_mask_stats() const { return hmask_stats_; }
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
@@ -779,6 +786,11 @@ private:
     const uint32_t* hband_ = nullptr;
     int             hband_layers_ = 0, hband_words_ = 0;
     mutable HelperMaskStats hmask_stats_;
+    int             htall_ = 0;
+    int64_t         htall_rows_ = 0;
+    HelperLink*     helper_tall_ = nullptr;
+    /* The link a pass of `rows` on this lane hands to, or null. */
+    HelperLink* helper_for(int64_t rows) const;
     void xp_free(XpState& x);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);

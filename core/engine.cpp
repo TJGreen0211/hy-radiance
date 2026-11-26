@@ -789,12 +789,15 @@ void Engine::close_helpers() {
     if (helper_band_units_ > 0)
         for (auto& r : ranks_) {
             const Ctx::HelperMaskStats m = r->ctx.helper_mask_stats();
-            RAD_INFO("expert helpers: rank %d issued %lld routed layers with the band dropped, %lld "
-                     "whole on passes over %d rows, %lld whole on lane 1", r->index, (long long)m.masked,
-                     (long long)m.tall, kHelperMaxRows, (long long)m.lane1);
+            RAD_INFO("expert helpers: rank %d issued %lld routed layers with the band dropped (%lld of them "
+                     "passes over %d rows), %lld whole on passes over the links' rows, %lld whole on lane 1",
+                     r->index, (long long)m.masked, (long long)m.tall_masked, kHelperMaxRows, (long long)m.tall,
+                     (long long)m.lane1);
         }
     for (auto& r : ranks_) {
         r->ctx.helper_attach(nullptr);
+        r->ctx.helper_attach_tall(nullptr);
+        r->ctx.helper_tall(0);
         r->ctx.helper_band(nullptr, 0, 0);
     }
     for (size_t i = 0; i < helper_masks_.size(); ++i) {
@@ -811,6 +814,8 @@ void Engine::close_helpers() {
         (void)helper_ops_.release();
         helper_slab_ = nullptr;
     }
+    if (helper_ops_tall_ && helper_ops_tall_->ready()) (void)helper_ops_tall_.release();
+    helper_ops_tall_.reset();
     helper_ops_.reset();
     if (helper_slab_) rad_dev_free(helper_slab_, RAD_MEM_DEVICE);
     helper_slab_ = nullptr;
@@ -1313,12 +1318,15 @@ void Engine::helper_mask_refresh() {
         want[(size_t)bu.layer * hmask_words_ + (size_t)(bu.expert / 32)] |= 1u << (bu.expert % 32);
         ++dropped;
     }
-    if (want == hmask_now_) return;
-    const int64_t bytes = (int64_t)want.size() * 4;
+    std::vector<uint32_t> tall(want.size(), 0u);
+    for (size_t i = 0; i < want.size() && i < tall_bits_.size(); ++i) tall[i] = want[i] & tall_bits_[i];
+    if (want == hmask_now_ && tall == hmask_tall_) return;
+    const int64_t half = (int64_t)want.size() * 4, bytes = 2 * half;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
         if (rad_dev_set(r.device) < 0 || !hmask_pin_[ri]) return;
-        std::memcpy(hmask_pin_[ri], want.data(), (size_t)bytes);
+        std::memcpy(hmask_pin_[ri], want.data(), (size_t)half);
+        std::memcpy((uint8_t*)hmask_pin_[ri] + half, tall.data(), (size_t)half);
         if (rad_memcpy_async(helper_masks_[ri], hmask_pin_[ri], bytes, r.ctx.stream()) < 0 ||
             rad_event_record(hmask_ev_[ri], r.ctx.stream()) < 0) {
             RAD_ERR("expert helpers: the band mask's copy to rank %d failed", r.index);
@@ -1328,6 +1336,7 @@ void Engine::helper_mask_refresh() {
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     hmask_now_ = std::move(want);
+    hmask_tall_ = std::move(tall);
     hmask_dropped_ = dropped;
 }
 

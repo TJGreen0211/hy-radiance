@@ -13,7 +13,8 @@
 /* A build without HIP has no helper cards: the engine refuses `expert-helpers` there before any of
  * these could run. */
 extern "C" int rad_hl_send_launch(uint8_t*, uint64_t*, uint64_t*, const rad::HelperSeg*, int, uint32_t, uint64_t*,
-                                  uint32_t, uint32_t, rad::HelperStamp*, void*) { return -1; }
+                                  uint32_t, uint32_t, rad::HelperStamp*, void*, const uint32_t*, uint32_t,
+                                  uint32_t, uint32_t) { return -1; }
 extern "C" int rad_hl_mark_launch(uint64_t*, uint64_t, void*) { return -1; }
 extern "C" int rad_hl_rearm_launch(uint64_t*, const uint64_t*, void*) { return -1; }
 extern "C" int rad_hl_standin_launch(const uint8_t*, uint8_t*, uint64_t, uint64_t, rad::HelperCount*, void*) {
@@ -26,14 +27,14 @@ extern "C" int rad_hl_check_launch(const uint8_t*, uint32_t, uint32_t, const uin
 extern "C" int rad_hl_init_launch(rad::HelperCount*, void*) { return -1; }
 extern "C" int rad_hl_clock_khz(int) { return -1; }
 extern "C" int rad_hl_keepalive_launch(const uint32_t*, uint32_t, void*) { return -1; }
+extern "C" int rad_hl_tick_launch(uint64_t*, uint32_t, uint32_t, const uint32_t*, void*) { return -1; }
+extern "C" int rad_hl_swiglu_launch(const uint16_t*, uint16_t*, const int32_t*, uint32_t, float, void*) { return -1; }
 #endif
 
 namespace rad {
 
 namespace {
 
-constexpr int64_t kInboxBytes  = kHelperMaskOff + 4 * kHelperMaskWords;
-constexpr int64_t kOutboxBytes = kHelperMaxRows * kHelperOutRowMax;
 constexpr int64_t kStampBytes  = (int64_t)sizeof(HelperStamp) * kHelperRing;
 constexpr int64_t kStageBytes  = 2 * (int64_t)sizeof(HelperCount) + 64 + kStampBytes;
 /* Handshakes the helper's thread issues at a time, and how many such groups it keeps queued ahead
@@ -64,6 +65,15 @@ int HelperLink::open(const Opts& o) {
     n_rank_.store(0);
     n_helper_ = 0;
     pending_ = false;
+    if (o.max_rows < 1 || o.in_row_max < 16 || o.in_row_max % 16 || o.out_row_max < 16 || o.out_row_max % 16 ||
+        (o.max_rows > kHelperMaxRows && !(o.ops && o.ops->ready()))) {
+        RAD_ERR("expert helper %d: a link of %d rows (%lld and %lld bytes a row) is not one it serves%s", o.index,
+                o.max_rows, (long long)o.in_row_max, (long long)o.out_row_max,
+                o.max_rows > kHelperMaxRows ? " (a tall link needs the real op)" : "");
+        return RAD_E_INVAL;
+    }
+    inbox_bytes_ = helper_mask_off(o.max_rows, o.in_row_max) + 4 * kHelperMaskWords;
+    outbox_bytes_ = (int64_t)o.max_rows * o.out_row_max;
     const int khz = rad_hl_clock_khz(o.rank_dev);
     khz_rank_ = khz > 0 ? (double)khz : 100000.0;
     /* Both ways: the rank writes the inbox and S_in, the helper the outbox and S_out. */
@@ -77,7 +87,7 @@ int HelperLink::open(const Opts& o) {
         return RAD_E_DEVICE;
     };
     RAD_TRY(rad_dev_set(o.helper_dev));
-    inbox_ = (uint8_t*)rad_dev_alloc_uncached(kInboxBytes);
+    inbox_ = (uint8_t*)rad_dev_alloc_uncached(inbox_bytes_);
     s_in_ = (uint64_t*)rad_dev_alloc_uncached(256);
     helper_cnt_ = (HelperCount*)rad_dev_alloc(sizeof(HelperCount), RAD_MEM_DEVICE);
     if (!inbox_ || !s_in_ || !helper_cnt_) return fail("no helper-card memory for the inbox and its mark");
@@ -86,14 +96,14 @@ int HelperLink::open(const Opts& o) {
         if (rad_stream_create(&t, 0) < 0) return fail("no stream on the helper card");
         int rc = rad_memset_async(s_in_, 0, 256, t);
         if (rc >= 0) rc = rad_hl_mark_launch(s_in_, 1, t);   /* armed; s_in_[1], the stop word, 0 */
-        if (rc >= 0) rc = rad_memset_async(inbox_, 0, kInboxBytes, t);
+        if (rc >= 0) rc = rad_memset_async(inbox_, 0, inbox_bytes_, t);
         if (rc >= 0) rc = rad_hl_init_launch(helper_cnt_, t);
         if (rc >= 0) rc = rad_stream_sync(t);
         rad_stream_destroy(t);
         if (rc < 0) return fail("the helper card's boxes could not be cleared");
     }
     RAD_TRY(rad_dev_set(o.rank_dev));
-    outbox_ = (uint8_t*)rad_dev_alloc_uncached(kOutboxBytes);
+    outbox_ = (uint8_t*)rad_dev_alloc_uncached(outbox_bytes_);
     s_out_ = (uint64_t*)rad_dev_alloc_uncached(256);
     rank_cnt_ = (HelperCount*)rad_dev_alloc(sizeof(HelperCount), RAD_MEM_DEVICE);
     stamps_ = (HelperStamp*)rad_dev_alloc(kStampBytes, RAD_MEM_DEVICE);
@@ -106,7 +116,7 @@ int HelperLink::open(const Opts& o) {
         if (rad_stream_create(&t, 0) < 0) return fail("no stream on the rank card");
         int rc = rad_memset_async(s_out_, 0, 256, t);
         if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 1, t);
-        if (rc >= 0) rc = rad_memset_async(outbox_, 0, kOutboxBytes, t);
+        if (rc >= 0) rc = rad_memset_async(outbox_, 0, outbox_bytes_, t);
         if (rc >= 0) rc = rad_memset_async(stamps_, 0, kStampBytes, t);
         if (rc >= 0) rc = rad_memset_async(ctr_, 0, 256, t);
         if (rc >= 0) rc = rad_hl_init_launch(rank_cnt_, t);
@@ -150,9 +160,10 @@ int HelperLink::open(const Opts& o) {
         close();
         return RAD_E_DEVICE;
     }
-    RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); %s, copy-out "
+    RAD_INFO("expert helper %d%s: card %d (%s) paired with rank %d (card %d), passes of up to %d rows; %s, copy-out "
              "%s%s%s%s%s",
-             o.index, o.helper_dev, dev_pci_address(o.helper_dev).c_str(), o.rank, o.rank_dev,
+             o.index, o.max_rows > kHelperMaxRows ? " (tall)" : "", o.helper_dev,
+             dev_pci_address(o.helper_dev).c_str(), o.rank, o.rank_dev, o.max_rows,
              o.ops && o.ops->ready() ? "computes its band's experts (E-01d)" : "stand-in op (E-01a)",
              o.side ? "on its own stream" : "on the rank's queue",
              o.check ? ", partials checked" : "", o.stress ? ", stress delays" : "",
@@ -198,7 +209,7 @@ void HelperLink::helper_main() {
             rc = rad_stream_wait_value(hs_, s_in_, 0, ~0ull, RAD_WAIT_EQ);
             if (rc >= 0) rc = rad_hl_rearm_launch(s_in_, s_in_ + 1, hs_);
             if (rc >= 0 && computes()) {
-                rc = o_.ops->issue(hs_, inbox_, outbox_, (uint32_t)kHelperOutRowMax, s_out_);   /* marks S_out */
+                rc = o_.ops->issue(hs_, inbox_, outbox_, (uint32_t)o_.out_row_max, s_out_);   /* marks S_out */
             } else if (rc >= 0) {
                 rc = rad_hl_standin_launch(inbox_, outbox_, n, delay, helper_cnt_, hs_);
                 if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 0, hs_);
@@ -226,7 +237,7 @@ void HelperLink::helper_main() {
 
 int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row,
                      const uint32_t* mask, uint32_t mask_words) {
-    if (!open_ || rows <= 0 || rows > kHelperMaxRows || out_row <= 0 || out_row > kHelperOutRowMax ||
+    if (!open_ || rows <= 0 || rows > o_.max_rows || out_row <= 0 || out_row > o_.out_row_max ||
         out_row % 16 || n_seg <= 0 || n_seg > kHelperParts)
         return RAD_OK;
     if (pending_) RAD_TRY(recv(s, layer));   /* a pass that sent twice without a gather between */
@@ -244,7 +255,8 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
         cs = side_;
     }
     if (rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
-                           o_.timing ? stamps_ : nullptr, cs, mask, mask_words) < 0) {
+                           o_.timing ? stamps_ : nullptr, cs, mask, mask_words, (uint32_t)o_.max_rows,
+                           (uint32_t)o_.in_row_max) < 0) {
         RAD_ERR("expert helper %d: the copy-out of handshake %llu could not be issued", o_.index,
                 (unsigned long long)n);
         return RAD_E_DEVICE;
@@ -309,11 +321,11 @@ std::string HelperLink::report() {
     std::vector<HelperStamp> st;
     if (snapshot(&rc, &hc, &card_n, o_.timing ? &st : nullptr) < 0)
         return fmt("expert helper %d: counters unreadable: %s", o_.index, rad_dev_last_error());
-    std::string s = fmt("expert helper %d: %llu handshakes from rank %d (%llu issued by its thread, the rest "
+    std::string s = fmt("expert helper %d%s: %llu handshakes from rank %d (%llu issued by its thread, the rest "
                         "played from recorded passes), %llu issued on the helper; "
                         "partials checked %u, wrong 16 B words %u in %u (handshakes %u..%u); helper "
                         "headers seen %u, wrong %u (handshakes %u..%u)",
-                        o_.index, (unsigned long long)card_n, o_.rank, (unsigned long long)n_rank_.load(),
+                        o_.index, o_.max_rows > kHelperMaxRows ? " (tall)" : "", (unsigned long long)card_n, o_.rank, (unsigned long long)n_rank_.load(),
                         (unsigned long long)n_helper_.load(), rc.checked, rc.bad_words, rc.bad_handshakes,
                         rc.bad_handshakes ? rc.first : 0u, rc.last, hc.checked, hc.bad_handshakes,
                         hc.bad_handshakes ? hc.first : 0u, hc.last);
@@ -353,6 +365,10 @@ void HelperLink::close() {
         if (ka_.joinable()) ka_.join();
         th_.join();
         if (started_.load()) RAD_INFO("%s", report().c_str());
+        if (o_.ops && rad_dev_set(o_.helper_dev) >= 0) {
+            const std::string st = o_.ops->stage_report();
+            if (!st.empty()) RAD_INFO("expert helper %d%s: %s", o_.index, o_.max_rows > kHelperMaxRows ? " (tall)" : "", st.c_str());
+        }
         RAD_INFO("expert helper %d: its queue is left parked on its next wait, with its buffers, until "
                  "the process exits", o_.index);
         open_ = false;

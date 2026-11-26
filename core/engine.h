@@ -308,6 +308,8 @@ private:
     struct HelperBandUnit { int32_t layer, expert; std::vector<int32_t> unit; };
     std::vector<HelperBandUnit> band_units_;
     std::vector<uint32_t> hmask_now_;
+    std::vector<uint32_t> tall_bits_;    /* E-01f: the band's share the helper takes on prefill */
+    std::vector<uint32_t> hmask_tall_;   /* hmask_now_ within tall_bits_: prefill's mask */
     std::vector<void*> hmask_pin_;
     std::vector<RadEvent> hmask_ev_;
     int hmask_words_ = 0;
@@ -319,6 +321,9 @@ private:
      * range an expert: ExpertGroup), and each one's offset in the slab, [n_layers][n_expert], -1
      * outside the band. E-01d's ops read them. */
     std::unique_ptr<class HelperOps> helper_ops_;
+    std::unique_ptr<class HelperOps> helper_ops_tall_;   /* E-01f's prefill chain, on the same band */
+    bool tall_links_ = false;
+    std::vector<std::vector<int32_t>> hband_bits_;       /* bring-up only: each rank's units' mask bits */
     void* helper_slab_ = nullptr;
     int64_t helper_slab_bytes_ = 0;
     std::vector<int64_t> helper_off_;

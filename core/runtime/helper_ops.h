@@ -16,7 +16,8 @@
  *   moe_gather_inv     the weighted sum per token, bf16 [64, n_embd]
  *   hl_put             the pass's rows into the rank's outbox, released at system scope
  *
- * Everything after hl_prep launches at a fixed 64 rows, since the helper's thread issues ahead of
+ * Everything after hl_prep launches at a fixed row count (HelperGeom::rows: 64 for decode's link,
+ * 4,096 for E-01f's tall one), since the helper's thread issues ahead of
  * the rank and does not know a handshake's rows or layer; rows past the pass carry no slot, so the
  * sort, the GEMMs and the gather do no work for them. The weights are the band's whole experts,
  * relaid on the host by libhalo's own hooks (the bytes libr4d's give the ranks, for the unsharded
@@ -41,6 +42,10 @@ struct HelperGeom {
     int    ff = 0;           /* a whole expert's intermediate width */
     int    top_k = 0;
     double limit = 0.0;      /* SwiGLU clamp */
+    /* The chain's rows (every row after hl_prep launches at this many) and the inbox's row width:
+     * decode's link, or E-01f's tall one (helper.h). */
+    int     rows = 64;
+    int64_t in_row_max = 4096;
 };
 
 /* One expert's four relaid buffers: gate_up codes and scales, down codes and scales. */
@@ -72,11 +77,14 @@ public:
     int issue(RadStream s, const uint8_t* inbox, uint8_t* outbox, uint32_t out_row_max, uint64_t* s_out);
     void close();
     bool ready() const { return built_; }
+    /* With RADIANCE_HELPER_OPSTAMP=1, each stage's p50 over the last handshakes; empty otherwise. */
+    std::string stage_report();
 
 private:
     struct Row { const RadKernelInfo* k = nullptr; std::vector<RadParam> p; std::vector<RadTensor> t;
                  void* scratch = nullptr; int64_t scratch_bytes = 0; };
     int  launch(Row& r, RadStream s, const char* what);
+    static constexpr int kTicks = 9;   /* stage stamps: after the wait, then after each of 8 stages */
     int  setup_rows();
 
     HelperGeom g_;
@@ -97,7 +105,9 @@ private:
     int32_t *lid_ = nullptr, *sorted_ = nullptr, *eoff_ = nullptr, *ecnt_ = nullptr, *inv_ = nullptr;
     uint16_t *egu_ = nullptr, *eff_ = nullptr, *edn_ = nullptr, *part_ = nullptr;
     uint32_t* cur_rows_ = nullptr; /* [0] the handshake's rows, [1] its layer, [2] bad headers */
-    Row sort_, gu_, sw_, q_, dn_, ga_;
+    uint64_t* ticks_ = nullptr;    /* RADIANCE_HELPER_OPSTAMP's ring (hl_tick) */
+    Row sort_, gu_, q_, dn_, ga_;
+    std::vector<Row> sw_;          /* in pieces: the row takes at most 65,535 rows a launch */
 };
 
 }  /* namespace rad */

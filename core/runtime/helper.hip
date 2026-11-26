@@ -22,15 +22,18 @@ struct SendArgs {
     uint32_t     n_seg, rows, layer, out_row, in_bytes, wide;
     const uint32_t* mask;                    /* the layer's drop mask (rank's card), or null */
     uint32_t     mask_words;
+    uint64_t     mask_off;                   /* the mask's place in the inbox (the link's) */
+    unsigned long long* done;                /* workgroups finished, on a launch of more than one */
 };
 
-/* The rank's half of a handshake in one dispatch, one workgroup (so no completion counter is
- * needed): copy the parts into the inbox, then mark S_in. Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
+/* The rank's half of a handshake in one dispatch: copy the parts into the inbox, then mark S_in.
+ * A decode pass is one workgroup; a tall one (E-01f: megabytes across the helper's link) is many,
+ * and the last to finish marks, counted in `done`. Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
  * uncached VRAM across the link; 16-byte stores where every range allows (a narrow store into
  * uncached peer memory is a link transaction of its own). Every lane waits for its stores before the
  * barrier, so the mark, stored after it, cannot overtake a byte. */
 __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
-    const uint32_t tid = threadIdx.x, nth = blockDim.x;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x, nth = gridDim.x * blockDim.x;
     if (tid == 0) {
         /* The count lives on the card, so a recorded pass replays this dispatch unchanged and each
          * play still makes the next handshake. Only this stream writes it. */
@@ -45,7 +48,7 @@ __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
         h.out_row = a.out_row;
         h.pad[0] = a.mask_words;
         /* the layer's mask, before the header that names it (both released below) */
-        uint32_t* mw = reinterpret_cast<uint32_t*>(a.inbox + rad::kHelperMaskOff);
+        uint32_t* mw = reinterpret_cast<uint32_t*>(a.inbox + a.mask_off);
         for (uint32_t w = 0; w < a.mask_words; ++w) mw[w] = a.mask[w];
         const uint4* hs = reinterpret_cast<const uint4*>(&h);
         uint4* hd = reinterpret_cast<uint4*>(a.inbox);
@@ -69,7 +72,14 @@ __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
      * inbox headers and the rank stale partials by the million (E-01a, v3). */
     __threadfence_system();
     __syncthreads();
-    if (tid == 0) __hip_atomic_store(a.s_in, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (threadIdx.x != 0) return;
+    if (gridDim.x > 1) {
+        /* Each workgroup's stores are complete (its fence) before its count; the last one marks. */
+        if (atomicAdd(a.done, 1ull) != (unsigned long long)gridDim.x - 1ull) return;
+        *a.done = 0ull;
+        __threadfence_system();
+    }
+    __hip_atomic_store(a.s_in, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 /* A mark: the new value, released at system scope. */
@@ -193,8 +203,8 @@ constexpr int kGrid = 32, kBlock = 256;
 extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
                                   int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
                                   rad::HelperStamp* stamps, void* stream, const uint32_t* mask,
-                                  uint32_t mask_words) {
-    if (n_seg < 0 || n_seg > rad::kHelperParts || rows > (uint32_t)rad::kHelperMaxRows) return -1;
+                                  uint32_t mask_words, uint32_t max_rows, uint32_t in_row_max) {
+    if (n_seg < 0 || n_seg > rad::kHelperParts || rows > max_rows) return -1;
     SendArgs a{};
     a.inbox = inbox;
     a.s_in = s_in;
@@ -208,20 +218,24 @@ extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_ou
     bool wide = ((uintptr_t)inbox % 16u) == 0;
     uint64_t off = 0;
     for (int p = 0; p < n_seg; ++p) {
-        if (seg[p].row_bytes <= 0 || seg[p].row_bytes % 4 || seg[p].row_bytes > rad::kHelperInRowMax) return -1;
+        if (seg[p].row_bytes <= 0 || seg[p].row_bytes % 4 || seg[p].row_bytes > (int64_t)in_row_max) return -1;
         a.src[p] = seg[p].src;
         a.bytes[p] = (uint64_t)seg[p].row_bytes * rows;
         a.off[p] = off;
         wide = wide && (a.bytes[p] % 16u) == 0 && ((uintptr_t)seg[p].src % 16u) == 0 && (off % 16u) == 0;
         off += a.bytes[p];
     }
-    if (off > (uint64_t)rad::kHelperMaxRows * rad::kHelperInRowMax) return -1;
+    if (off > (uint64_t)max_rows * in_row_max) return -1;
     a.in_bytes = (uint32_t)off;
     if (mask_words > rad::kHelperMaskWords) return -1;
     a.mask = mask;
     a.mask_words = mask ? mask_words : 0u;
     a.wide = wide ? 1u : 0u;
-    hipLaunchKernelGGL(hl_send, dim3(1), dim3(512), 0, (hipStream_t)stream, a);
+    a.mask_off = (uint64_t)rad::helper_mask_off(max_rows, in_row_max);
+    a.done = reinterpret_cast<unsigned long long*>(ctr + 2);
+    /* A decode pass in one workgroup, as E-01a measured it; a tall one in 64 (7 MB at 4,096 rows). */
+    const uint32_t grid = rows <= (uint32_t)rad::kHelperMaxRows ? 1u : 64u;
+    hipLaunchKernelGGL(hl_send, dim3(grid), dim3(512), 0, (hipStream_t)stream, a);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -275,21 +289,23 @@ extern "C" int rad_hl_clock_khz(int device) {
 }
 
 /* ------------------------------------------------------------------ the helper's ops (helper_ops.h)
- * Block r < 64 serves row r; block 64 copies the layer's tables and publishes rows and layer. The
+ * Block r < max_rows serves row r; block max_rows copies the layer's tables and publishes rows and layer. The
  * header was published by the copy-out and acquired by the helper's wait at system scope. A header
  * that is not a pass the ops serve gives every slot -1: an all-zero partial, counted in cur[2]. */
 struct PrepArgs {
     const uint8_t* inbox; uint8_t* xq; float* xs; int32_t* lid; float* lew;
     const int32_t* remap; void* const* tabs_all; void** tabs_cur; uint32_t* cur;
     uint32_t n_layer, n_expert, n_embd, s_bytes, top_k, n_tab;
+    uint32_t max_rows;   /* the chain's rows: block max_rows copies the tables */
+    uint64_t mask_off;
 };
 __global__ __launch_bounds__(256) void hl_prep(PrepArgs a) {
     const HelperHdr* h = reinterpret_cast<const HelperHdr*>(a.inbox);
     const uint32_t rows = h->rows, layer = h->layer, k = a.top_k;
-    const bool ok = rows >= 1 && rows <= (uint32_t)rad::kHelperMaxRows && layer < a.n_layer &&
+    const bool ok = rows >= 1 && rows <= a.max_rows && layer < a.n_layer &&
                     h->in_bytes == rows * (a.n_embd + a.s_bytes + 2u * k * 4u);
     const uint32_t r = blockIdx.x, tid = threadIdx.x;
-    if (r == (uint32_t)rad::kHelperMaxRows) {
+    if (r == a.max_rows) {
         if (ok)
             for (uint32_t i = tid; i < 8u * a.n_tab; i += blockDim.x)
                 a.tabs_cur[i] = a.tabs_all[(size_t)layer * 8u * a.n_tab + i];
@@ -313,6 +329,9 @@ __global__ __launch_bounds__(256) void hl_prep(PrepArgs a) {
     const size_t at_ids = (size_t)rows * (a.n_embd + a.s_bytes);
     const int32_t* ids = reinterpret_cast<const int32_t*>(pay + at_ids + (size_t)r * k * 4u);
     const float* ew = reinterpret_cast<const float*>(pay + at_ids + (size_t)rows * k * 4u + (size_t)r * k * 4u);
+    __shared__ uint32_t mine;
+    if (tid == 0) mine = 0u;
+    __syncthreads();
     if (tid < k) {
         const int32_t id = ids[tid];
         int32_t l = id >= 0 && id < (int32_t)a.n_expert ? a.remap[(size_t)layer * a.n_expert + id] : -1;
@@ -320,23 +339,26 @@ __global__ __launch_bounds__(256) void hl_prep(PrepArgs a) {
          * rank is theirs (the mask follows residency). */
         const uint32_t mw = h->pad[0];
         if (l >= 0 && mw) {
-            const uint32_t* m = reinterpret_cast<const uint32_t*>(a.inbox + rad::kHelperMaskOff);
+            const uint32_t* m = reinterpret_cast<const uint32_t*>(a.inbox + a.mask_off);
             if ((uint32_t)id / 32u >= mw || !((m[id / 32] >> (id % 32)) & 1u)) l = -1;
         }
         a.lid[r * k + tid] = l;
         a.lew[r * k + tid] = l >= 0 ? ew[tid] : 0.0f;
-        if (l >= 0) atomicAdd(&a.cur[5], 1u);   /* slots the helper computes (hl_early) */
+        if (l >= 0) atomicAdd(&mine, 1u);
     }
+    __syncthreads();
+    if (tid == 0 && mine) atomicAdd(&a.cur[5], mine);   /* slots the helper computes (hl_early) */
 }
 
 /* A handshake with no slot the helper computes (every band expert routed here is resident on the
  * ranks): its zero partial and S_out at once, so the rank does not wait for the chain behind (which
  * then does no work), and cur[4] tells hl_put and the last mark to stand down. One workgroup, so
  * the zero rows are written before the mark. cur[5], the count hl_prep raised, is reset here. */
-__global__ __launch_bounds__(256) void hl_early(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes) {
+__global__ __launch_bounds__(256) void hl_early(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes,
+                                                uint32_t allow) {
     __shared__ uint32_t go;
     if (threadIdx.x == 0) {
-        go = cur[0] > 0u && cur[5] == 0u;
+        go = allow && cur[0] > 0u && cur[5] == 0u;
         cur[4] = go;
         cur[5] = 0u;
     }
@@ -370,20 +392,74 @@ __global__ __launch_bounds__(256) void hl_put(const uint16_t* part, uint8_t* out
     __threadfence_system();
 }
 
-extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, int32_t* lid, float* lew,
-                                  const int32_t* remap, void* const* tabs_all, void** tabs_cur,
-                                  uint32_t* cur, uint32_t n_layer, uint32_t n_expert, uint32_t n_embd,
-                                  uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, void* stream) {
-    if (n_embd % 16u || s_bytes % 4u || top_k > 256u) return -1;
-    PrepArgs a{ inbox, xq, xs, lid, lew, remap, tabs_all, tabs_cur, cur, n_layer, n_expert, n_embd,
-                s_bytes, top_k, n_tab };
-    hipLaunchKernelGGL(hl_prep, dim3(rad::kHelperMaxRows + 1), dim3(256), 0, (hipStream_t)stream, a);
+/* Debug stage stamps of the helper's chain (RADIANCE_HELPER_OPSTAMP=1): ring[0] counts handshakes
+ * (advanced at slot 0); entry i holds slots' wall clocks, and at slot 1 the pass's rows and the
+ * helper's slots (cur[0], cur[5], before hl_early resets it). */
+__global__ void hl_tick(uint64_t* ring, uint32_t slot, uint32_t n_slots, const uint32_t* cur) {
+    if (slot == 0) ring[0] += 1;
+    uint64_t* e = ring + 8 + (ring[0] % 1024u) * (n_slots + 2u);
+    e[slot] = (uint64_t)wall_clock64();
+    if (slot == 1) { e[n_slots] = cur[0]; e[n_slots + 1] = cur[5]; }
+}
+extern "C" int rad_hl_tick_launch(uint64_t* ring, uint32_t slot, uint32_t n_slots, const uint32_t* cur, void* stream) {
+    hipLaunchKernelGGL(hl_tick, dim3(1), dim3(1), 0, (hipStream_t)stream, ring, slot, n_slots, cur);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes, void* stream) {
+/* SwiGLU over the sorted slots the helper computes only (E-01f): libhalo's swiglu_clamped_bf16 at
+ * a chain's fixed rows reads every slot row, 65,536 at a tall pass, a quarter of them live. The live
+ * count is the sort's last offset. Each element as libhalo's kernel computes it (clamp, SiLU times
+ * up, bf16 round to nearest even); four columns a thread. */
+__device__ __forceinline__ float hl_bf(uint32_t h) { return __builtin_bit_cast(float, h << 16); }
+__device__ __forceinline__ uint32_t hl_rne(float f) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+__global__ __launch_bounds__(256) void hl_swiglu(const uint16_t* gu, uint16_t* y, const int32_t* live,
+                                                 uint32_t n, float limit) {
+    const uint32_t rows = (uint32_t)*live, q = n / 4u;
+    for (uint32_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        const uint2* g4 = reinterpret_cast<const uint2*>(gu + (size_t)r * 2u * n);
+        const uint2* u4 = reinterpret_cast<const uint2*>(gu + (size_t)r * 2u * n + n);
+        uint2* y4 = reinterpret_cast<uint2*>(y + (size_t)r * n);
+        for (uint32_t c = threadIdx.x; c < q; c += blockDim.x) {
+            const uint2 gv = g4[c], uv = u4[c];
+            const uint32_t gw[4] = { gv.x & 0xffffu, gv.x >> 16, gv.y & 0xffffu, gv.y >> 16 };
+            const uint32_t uw[4] = { uv.x & 0xffffu, uv.x >> 16, uv.y & 0xffffu, uv.y >> 16 };
+            uint32_t o[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = fminf(hl_bf(gw[j]), limit);
+                const float u = fminf(fmaxf(hl_bf(uw[j]), -limit), limit);
+                o[j] = hl_rne((g / (1.0f + expf(-g))) * u);
+            }
+            y4[c] = make_uint2(o[0] | (o[1] << 16), o[2] | (o[3] << 16));
+        }
+    }
+}
+extern "C" int rad_hl_swiglu_launch(const uint16_t* gu, uint16_t* y, const int32_t* live, uint32_t n, float limit,
+                                    void* stream) {
+    if (n % 4u) return -1;
+    hipLaunchKernelGGL(hl_swiglu, dim3(1024), dim3(256), 0, (hipStream_t)stream, gu, y, live, n, limit);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, int32_t* lid, float* lew,
+                                  const int32_t* remap, void* const* tabs_all, void** tabs_cur,
+                                  uint32_t* cur, uint32_t n_layer, uint32_t n_expert, uint32_t n_embd,
+                                  uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, uint32_t max_rows,
+                                  uint32_t in_row_max, void* stream) {
+    if (n_embd % 16u || s_bytes % 4u || top_k > 256u || max_rows == 0) return -1;
+    PrepArgs a{ inbox, xq, xs, lid, lew, remap, tabs_all, tabs_cur, cur, n_layer, n_expert, n_embd,
+                s_bytes, top_k, n_tab, max_rows, (uint64_t)rad::helper_mask_off(max_rows, in_row_max) };
+    hipLaunchKernelGGL(hl_prep, dim3(max_rows + 1), dim3(256), 0, (hipStream_t)stream, a);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_hl_early_launch(uint8_t* outbox, uint64_t* s_out, uint32_t* cur, uint32_t row_bytes,
+                                   uint32_t allow, void* stream) {
     if (row_bytes % 16u) return -1;
-    hipLaunchKernelGGL(hl_early, dim3(1), dim3(256), 0, (hipStream_t)stream, outbox, s_out, cur, row_bytes);
+    hipLaunchKernelGGL(hl_early, dim3(1), dim3(256), 0, (hipStream_t)stream, outbox, s_out, cur, row_bytes, allow);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
@@ -393,9 +469,9 @@ extern "C" int rad_hl_mark_late_launch(uint64_t* word, const uint32_t* cur, void
 }
 
 extern "C" int rad_hl_put_launch(const uint16_t* part, uint8_t* outbox, const uint32_t* cur, uint32_t row_bytes,
-                                 uint32_t out_row_max, void* stream) {
-    if (row_bytes % 16u || row_bytes > out_row_max) return -1;
-    hipLaunchKernelGGL(hl_put, dim3(rad::kHelperMaxRows), dim3(256), 0, (hipStream_t)stream, part, outbox,
+                                 uint32_t out_row_max, uint32_t max_rows, void* stream) {
+    if (row_bytes % 16u || row_bytes > out_row_max || max_rows == 0) return -1;
+    hipLaunchKernelGGL(hl_put, dim3(max_rows), dim3(256), 0, (hipStream_t)stream, part, outbox,
                        cur, row_bytes);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
