@@ -30,9 +30,10 @@ int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t
 
 /* The same passes helper_send serves, on every rank: lane 0, 1..kHelperMaxRows rows. */
 const void* Ctx::helper_mask(int layer, int64_t rows) const {
-    if (!hband_ || lane_ != 0 || rows <= 0 || rows > kHelperMaxRows || layer < 0 ||
-        layer >= hband_layers_)
-        return nullptr;
+    if (!hband_ || layer < 0 || layer >= hband_layers_) return nullptr;
+    if (lane_ != 0) { ++hmask_stats_.lane1; return nullptr; }
+    if (rows <= 0 || rows > kHelperMaxRows) { ++hmask_stats_.tall; return nullptr; }
+    ++hmask_stats_.masked;
     return hband_ + (size_t)layer * (size_t)hband_words_;
 }
 

@@ -376,6 +376,10 @@ public:
         hband_ = dev; hband_layers_ = n_layer; hband_words_ = words;
     }
     const void* helper_mask(int layer, int64_t rows) const;
+    /* Routed-layer issues while a band is set: masked, and kept whole because the pass was taller
+     * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
+    struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0; };
+    HelperMaskStats helper_mask_stats() const { return hmask_stats_; }
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
      * last credited, so it sees every histogram in order. The readers below take that bank; they
@@ -773,6 +777,7 @@ private:
     HelperLink* helper_ = nullptr;
     const uint32_t* hband_ = nullptr;
     int             hband_layers_ = 0, hband_words_ = 0;
+    mutable HelperMaskStats hmask_stats_;
     void xp_free(XpState& x);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);

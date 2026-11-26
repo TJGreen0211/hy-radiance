@@ -786,6 +786,13 @@ Engine::Readback::~Readback() {
 /* Detach every link from its rank, then close it: the close logs the link's counters, releases a
  * helper queue parked on a wait and joins its thread. The ranks are idle by now. */
 void Engine::close_helpers() {
+    if (helper_band_units_ > 0)
+        for (auto& r : ranks_) {
+            const Ctx::HelperMaskStats m = r->ctx.helper_mask_stats();
+            RAD_INFO("expert helpers: rank %d issued %lld routed layers with the band dropped, %lld "
+                     "whole on passes over %d rows, %lld whole on lane 1", r->index, (long long)m.masked,
+                     (long long)m.tall, kHelperMaxRows, (long long)m.lane1);
+        }
     for (auto& r : ranks_) {
         r->ctx.helper_attach(nullptr);
         r->ctx.helper_band(nullptr, 0, 0);
