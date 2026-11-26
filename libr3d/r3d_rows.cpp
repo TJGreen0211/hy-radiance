@@ -155,6 +155,10 @@ static const RadOperandSpec oScatter[] = { { "v", RAD_OPD_IN, 0 }, { "idx", RAD_
 
 /* --- quantisation --- */
 static const RadParamSpec pQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype") };
+/* The rotated quantisers' parameters as libr4d and libavx declare them: `chained` (libr4d's opt-in
+ * chained form) is a device library's row choice, ignored here. */
+static const RadParamSpec pHadQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                          P_INTO("chained") };
 static const RadOperandSpec oQuantFp8[] = { { "x", RAD_OPD_IN, 0 }, { "q", RAD_OPD_OUT, 0 },
                                             { "scale", RAD_OPD_OUT, 0 } };
 static const RadOperandSpec oQuant[] = { { "x", RAD_OPD_IN, 0 }, { "q", RAD_OPD_OUT, 0 },
@@ -715,7 +719,7 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("gated_had_quant_i8", pGatedHadQuantI8, oGatedHadQuantI8,
            "A gated product (mode 0 silu(a)*b, mode 1 sigmoid(a)*b), a block Hadamard along n, "
            "then per-row symmetric int8: the rotation shrinks the row maximum, so int8 beats e4m3."),
-    SCHEMA("had_quant_act_fp8", pQuant, oQuantFp8,
+    SCHEMA("had_quant_act_fp8", pHadQuant, oQuantFp8,
            "A 128-wide block Hadamard, then per-group E4M3: the rotation shrinks the group maximum "
            "so e4m3's exponent bits carry the outliers better. A separate op, not a parameter."),
     SCHEMA("gated_had_quant_fp8", pGatedQuant, oGatedQuant,
@@ -724,7 +728,7 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("quant_cols_fp8", pMnDtype, oQuantCols,
            "E4M3 codes with one scale per column over every row: an attention's V for its fp8 P.V, "
            "the group running down a column. Two passes over the rows, split into chunks."),
-    SCHEMA("had_quant_act_i8g", pQuant, oQuantFp8,
+    SCHEMA("had_quant_act_i8g", pHadQuant, oQuantFp8,
            "A 128-wide block Hadamard, then per-group int8: the rotated form for the int8 trunk "
            "GEMMs, the codes row-major (the i8a8 dot2 GEMM reads stored order)."),
     SCHEMA("gated_had_quant_i8g", pGatedQuant, oGatedQuant,

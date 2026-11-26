@@ -180,6 +180,8 @@ extern "C" int halo_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream 
     const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];
     const RadTensor* gate = a->n_t > 7 ? halo_opt(a, 7) : nullptr;
     const RadTensor* inv  = a->n_t > 8 ? halo_opt(a, 8) : nullptr;
+    /* libr4d's drop mask (E-01 D3) is not served here */
+    if (a->n_t > 9 && halo_opt(a, 9)) return HALO_NO(RAD_E_UNSUPPORTED);
     const long ne = halo_geti_or(a, "n_expert", 0), k = halo_geti_or(a, "top_k", 0);
     const long nl = halo_geti_or(a, "n_local", ne), base = halo_geti_or(a, "expert_base", 0);
     const float factor = (float)halo_getf(a, "route_scale", 0);

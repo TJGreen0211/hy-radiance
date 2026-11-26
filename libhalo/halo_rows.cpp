@@ -1102,6 +1102,9 @@ static const RadOperandSpec oMoeScatterInv[] = {
     { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count",  RAD_OPD_OUT, 0 },
     { "inverse",       RAD_OPD_OUT, 0 },
+    /* libr4d's: the experts an expert helper serves, dropped (E-01 D3). Refused by this library's
+     * kernel; the helper's own chain names its experts through the slots instead. */
+    { "mask",          RAD_OPD_IN,  1 },
 };
 /* `a_order` ("token" or "sorted") says which rows the activation has: one per token, gathered
  * through sorted_tok, or one per (token, slot) already in scatter order. A routed block's two
@@ -1279,6 +1282,15 @@ static const RadParamSpec pQuantActFp8[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+/* The rotated quantisers' parameters as libr4d and libavx declare them: `chained` (libr4d's opt-in
+ * chained form) is a device library's row choice, ignored here. */
+static const RadParamSpec pHadQuantActCh[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    P_INTO("chained"),
 };
 static const RadOperandSpec oQuantActFp8[] = {
     { "x",     RAD_OPD_IN,  0 },
@@ -1468,6 +1480,9 @@ static const RadParamSpec pQsaSelect[] = {
      * indexer's scores being sums of relus; 1 ranks signed finite scores, nonfinite ones dead, for
      * indexers whose head weights can be negative. */
     { "signed", RAD_P_INT, RAD_OPTIONAL },
+    /* libr4d's and libavx's: 1 appends the query's own block last. Refused by this library's
+     * kernel (halo_qsa_select_bf16.hip). */
+    { "own",    RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oQsaSelect[] = {
     { "score",   RAD_OPD_IN,  0 },
@@ -1551,6 +1566,17 @@ static const RadParamSpec pRmsNormQuantFp8[] = {
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     P_F64O("wadd"),
+};
+/* rmsnorm_had_quant_i8g's, as libr4d declares it: `chained` is a device library's row choice,
+ * ignored here. */
+static const RadParamSpec pRmsNormHadQuantI8gCh[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    P_F64("eps"),
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    P_F64O("wadd"),
+    P_INTO("chained"),
 };
 static const RadOperandSpec oRmsNormQuantFp8[] = {
     { "x",        RAD_OPD_IN,     0 },
@@ -2014,7 +2040,7 @@ static const RadOperandSpec oRouterSigmoidScatter[] = {
     { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
     { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_OUT, 1 },
-    { "inverse", RAD_OPD_OUT, 1 }
+    { "inverse", RAD_OPD_OUT, 1 },      { "mask", RAD_OPD_IN, 1 }   /* libr4d's (E-01 D3); refused here */
 };
 /* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */
@@ -3795,7 +3821,7 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm_quant_fp8", pRmsNormQuantFp8, oRmsNormQuantFp8,
            "RMS norm and the fp8 activation quantiser in one pass over the row. The bf16 norm "
            "output the unfused pair wrote is still written, and the codes are taken over it."),
-    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormQuantFp8, oRmsNormQuantFp8,
+    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormHadQuantI8gCh, oRmsNormQuantFp8,
            "rmsnorm_quant_fp8 with had_quant_act_i8g's quantiser on its pass: a `group`-wide "
            "Hadamard of the bf16 norm output, then int8 codes per (row, `group`). `out_bf16` "
            "receives the UNROTATED norm output. Pairs only with an i8 weight stored rotated "
@@ -3874,7 +3900,7 @@ static const RadOpSchema kSchemas[] = {
            "quant_act_fp8 at INT8 codes: per-(row, `group`-column) symmetric int8, PLAIN ROW-MAJOR, "
            "the scale amax/127 and a code the value over it rounded to nearest-even. What the int8 "
            "trunk GEMMs (dtype i8a8) read."),
-    SCHEMA("had_quant_act_i8g", pQuantActFp8, oQuantActFp8,
+    SCHEMA("had_quant_act_i8g", pHadQuantActCh, oQuantActFp8,
            "quant_act_i8g with a `group`-wide Hadamard along K first; pairs with an i8 weight stored "
            "rotated, its scale carrying the residual factor of `group`."),
     SCHEMA("givens_rotate", pGivensRotate, oGivensRotate,
@@ -3888,7 +3914,7 @@ static const RadOpSchema kSchemas[] = {
            "(\"i8\": scale amax / 127, round to nearest; \"fp8\": E4M3, amax / 448). q is [M, parts * n] "
            "and scale [M, parts * n / group]; tdense is [parts * n, 128]. The same activation as "
            "the sequential rotation, up to the f16 rounding of T."),
-    SCHEMA("had_quant_act_fp8", pQuantActFp8, oQuantActFp8,
+    SCHEMA("had_quant_act_fp8", pHadQuantActCh, oQuantActFp8,
            "the same, with a `group`-wide Hadamard along K applied BEFORE the absmax. Pairs with "
            "an expert weight stored at dtype w4a8h, which carries the matching rotation and the "
            "residual factor of `group` folded into its scale -- so the consuming GEMM is the "

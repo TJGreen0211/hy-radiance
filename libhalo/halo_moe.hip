@@ -508,6 +508,8 @@ extern "C" int halo_rad_moe_scatter(const RadArgs* a, RadStream s) {
 extern "C" int halo_rad_moe_scatter_inv(const RadArgs* a, RadStream s) {
     const RadTensor* inv = halo_opt(a, 4);
     if (!inv) return HALO_NO(RAD_E_INVAL);
+    /* libr4d's drop mask (E-01 D3) is not served here */
+    if (a->n_t > 5 && halo_opt(a, 5)) return HALO_NO(RAD_E_UNSUPPORTED);
     return halo_moe::moe_scatter_body(a, s, inv);
 }
 

@@ -1196,6 +1196,9 @@ extern "C" int halo_rad_qsa_select(const RadArgs* a, RadStream stream) {
     const RadTensor* su = halo_opt(a, QL_SEQ);
     if (!sc || !bt || !nc || !po || !cu || !se || !ns || !su) return HALO_NO(RAD_E_INVAL);
     if (sc->rank != 2 || bt->rank != 2 || se->rank != 2) return HALO_NO(RAD_E_SHAPE);
+    /* `own` 1 (the query's own block appended last: Hy4-flash's indexer, libr4d's) is not served
+     * here; refused, so a model that asks for it resolves another library. */
+    if (halo_geti_or(a, "own", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     const long long topk  = halo_geti_or(a, "topk", 0);
     const long long ratio = halo_geti_or(a, "ratio", 0);
     const long long sgn   = halo_geti_or(a, "signed", 0);

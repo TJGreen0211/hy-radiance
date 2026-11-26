@@ -5068,6 +5068,9 @@ int chain_marks(void* stream, unsigned* seen, unsigned n) {
 size_t aql_code_registered(void) { return a_code_mark(); }
 
 int aql_code_resident(int device, int64_t* bytes, int* modules) {
+    /* The host backend beside HIP asks here: with no card the AQL backend has loaded no device
+     * code, so it refuses (DeviceBackend::code_resident) rather than naming a bad device. */
+    if (G().dev.empty()) return RAD_E_UNSUPPORTED;
     return a_code_resident(device, bytes, modules);
 }
 
