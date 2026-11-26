@@ -256,7 +256,7 @@ static const Flag g_flags[] = {
     "                                    ranks do not read, so output is unchanged (design E-01a).\n"
     "                                    RADIANCE_HELPER_CHECK, _STRESS, _PROBE and _TIMING=1 turn on\n"
     "                                    the partial check, random delays, the round-trip probe and\n"
-    "                                    its stamps" },
+    "                                    its stamps; _KEEPALIVE=0 lets the helper's link sleep (ASPM)" },
     { "--no-prefix-cache",    nullptr,  "disable prefix caching" },
     { "--prefix-resume",      "MODE",   "where a prefix hit resumes: exact (default) only where\n"
     "                                    an idle server's cold prefill of the prompt starts a\n"

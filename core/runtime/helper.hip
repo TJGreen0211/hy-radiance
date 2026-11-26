@@ -13,7 +13,7 @@ using rad::HelperStamp;
 struct SendArgs {
     uint8_t*     inbox;
     uint64_t*    s_in;                       /* marked 0 once the copy is out */
-    uint64_t*    s_out;                      /* re-armed (1) first */
+    uint64_t*    s_out;                      /* unused: the rank's wait re-arms it (helper.h) */
     const void*  src[rad::kHelperParts];
     uint64_t     bytes[rad::kHelperParts];   /* the part's whole copy */
     uint64_t     off[rad::kHelperParts];     /* its place in the payload, after the header */
@@ -23,19 +23,13 @@ struct SendArgs {
 };
 
 /* The rank's half of a handshake in one dispatch, one workgroup (so no completion counter is
- * needed): re-arm S_out, copy the parts into the inbox, then mark S_in.
- *
- * The re-arm belongs to the previous handshake (the rank waited on S_out == 0 before this pass's
- * gather); doing it here, before this handshake's S_in mark, is what keeps the helper's next
- * S_out = 0 from meeting a late re-arm, since the helper writes it only after it sees this mark.
- * Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
+ * needed): copy the parts into the inbox, then mark S_in. Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
  * uncached VRAM across the link; 16-byte stores where every range allows (a narrow store into
  * uncached peer memory is a link transaction of its own). Every lane waits for its stores before the
  * barrier, so the mark, stored after it, cannot overtake a byte. */
 __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
     const uint32_t tid = threadIdx.x, nth = blockDim.x;
     if (tid == 0) {
-        __hip_atomic_store(a.s_out, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         /* The count lives on the card, so a recorded pass replays this dispatch unchanged and each
          * play still makes the next handshake. Only this stream writes it. */
         const uint64_t n = *a.ctr + 1;

@@ -251,7 +251,10 @@ int HelperLink::recv(RadStream s, int layer) {
     if (o_.timing && rad_hl_stamp_launch(stamps_, 1, ctr_, s) < 0) return RAD_E_DEVICE;
     /* Agent scope: no L2 invalidate on the rank every layer. Whatever reads the partial loads it at
      * system scope (hl_check now; the gather's addend in E-01d must too). */
-    RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ | RAD_WAIT_AGENT));
+    /* RAD_WAIT_CONSUME re-arms S_out (0 -> -1) as the wait passes, on this queue: a re-arm anywhere
+     * else is unordered with this wait, which then could pass on the previous handshake's 0 (the
+     * copy-out on its own stream did that under stress: E-01a). */
+    RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ | RAD_WAIT_AGENT | RAD_WAIT_CONSUME));
     if (o_.timing && rad_hl_stamp_launch(stamps_, 2, ctr_, s) < 0) return RAD_E_DEVICE;
     /* S_out is re-armed by the next copy-out, ahead of its S_in mark (hl_send). */
     if (o_.check &&

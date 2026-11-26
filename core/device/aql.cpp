@@ -1546,7 +1546,8 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
         return RAD_E_INVAL;
     }
     const bool agent = (cond & RAD_WAIT_AGENT) != 0;
-    cond &= ~RAD_WAIT_AGENT;
+    const bool consume = (cond & RAD_WAIT_CONSUME) != 0;
+    cond &= ~(RAD_WAIT_AGENT | RAD_WAIT_CONSUME);
     if (cond != RAD_WAIT_EQ || value != 0 || mask != ~0ull) {
         device_set_error("rad_stream_wait_value: this backend waits only for a whole word to equal 0");
         return RAD_E_UNSUPPORTED;
@@ -1556,7 +1557,7 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
     if (capturing()) {
         TapeRec r;
         r.kind = kTapeValueWait;
-        r.fence = agent ? 1 : 0;   /* replayed with the same acquire */
+        r.fence = (uint8_t)((agent ? 1 : 0) | (consume ? 2 : 0));   /* replayed the same way */
         r.s = s;
         r.ev = const_cast<void*>(addr);
         t_tape->rec.push_back(r);
@@ -1565,8 +1566,9 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
     dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
     note_value_word(dep.handle);
     /* System scope unless the caller's readers load at system scope (device.h). */
-    return barrier(s, dep, hsa_signal_t{0}, agent ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM,
-                   HSA_FENCE_SCOPE_NONE);
+    /* RAD_WAIT_CONSUME: the word is the completion signal too, decremented as the packet completes. */
+    return barrier(s, dep, consume ? dep : hsa_signal_t{0},
+                   agent ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE);
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
@@ -2921,7 +2923,8 @@ int a_tape_play(RadTape rt, int from, int to) {
         rc = r.kind == kTapeRecord ? a_event_record(r.ev, (RadStream)r.s)
              : r.kind == kTapeWait ? a_event_wait((RadStream)r.s, r.ev)
                                    : a_wait_value((RadStream)r.s, r.ev, 0, ~0ull,
-                                                  RAD_WAIT_EQ | (r.fence ? RAD_WAIT_AGENT : 0));
+                                                  RAD_WAIT_EQ | ((r.fence & 1) ? RAD_WAIT_AGENT : 0) |
+                                                      ((r.fence & 2) ? RAD_WAIT_CONSUME : 0));
     }
     run.end();
     stamp.end();

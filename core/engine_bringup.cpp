@@ -5912,7 +5912,10 @@ int Engine::open_helpers() {
         o.stress = env_on("RADIANCE_HELPER_STRESS");
         o.probe = env_on("RADIANCE_HELPER_PROBE");
         o.timing = env_on("RADIANCE_HELPER_TIMING") || o.probe;
-        o.keepalive = env_on("RADIANCE_HELPER_KEEPALIVE");
+        /* On unless RADIANCE_HELPER_KEEPALIVE=0: with the link left to sleep, K = 1 cost c4/c8 up to
+         * ~10 % a step; kept awake, all of c1-c8 and 5 x 100K within +3 % of K = 0 (E-01a). */
+        o.keepalive = true;
+        if (const char* v = std::getenv("RADIANCE_HELPER_KEEPALIVE"); v && !std::strcmp(v, "0")) o.keepalive = false;
         if (const char* v = std::getenv("RADIANCE_HELPER_SIDE"); v && !std::strcmp(v, "0")) o.side = false;
         auto link = std::make_unique<HelperLink>();
         if (const int rc = link->open(o); rc < 0) {

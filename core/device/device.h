@@ -182,7 +182,12 @@ extern "C" int64_t rad_xp_behind(int device);
 enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1,
        /* or'd into `cond`: acquire at agent scope only (no L2 invalidate), for a waiter whose
         * readers load what the wait publishes with system-scope loads */
-       RAD_WAIT_AGENT = 0x100 };
+       RAD_WAIT_AGENT = 0x100,
+       /* or'd into `cond`: when the wait passes, the packet processor decrements the word (it is
+        * also the packet's completion signal), so a word that read 0 reads -1: re-armed in queue
+        * order, before anything behind the wait, with no dispatch. The word's 16 bytes after it
+        * must be zero (they are the signal's event fields). */
+       RAD_WAIT_CONSUME = 0x200 };
 extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
                                          int cond);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);

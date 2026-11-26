@@ -11,18 +11,21 @@
  * Per routed layer of a pass the paired rank makes one handshake n (a count each side keeps, one up
  * a handshake; the marks themselves are flags, E-01 D8 option b, since the AQL barrier-value packet
  * a monotonic counter would need is an extension these queues do not take):
- *   rank stream:   one dispatch: store S_out = 1 (the previous handshake's re-arm), copy-out
- *                  (latent codes, scales, ids, weights; a header with n and the row count) into
- *                  the inbox, store S_in = 0
+ *   rank:          one dispatch (copy-out: latent codes, scales, ids, weights, and a header with n
+ *                  and the row count, into the inbox; then store S_in = 0)
  *                  ... the rank's own experts and shared arm ...
- *                  wait S_out == 0 | (check) read the partial, count every 16 B not stamped n
+ *                  wait S_out == 0, which re-arms S_out (0 -> -1) as it passes
+ *                  | (check) read the partial, count every 16 B not stamped n
  *   helper queue:  wait S_in == 0 | store S_in = 1 | stand-in op: partial into the outbox |
  *                  store S_out = 0
- * Both flags start at 1. Each side re-arms the flag it waited on, on its own queue, before it next
- * marks the other (the rank in its next copy-out, ahead of that S_in mark), and the other side sets
- * a flag only after seeing that mark, so a set never meets a flag still set from the handshake
- * before. The rank's part is one dispatch and one queue wait a routed layer, which is what it adds
- * to the step; the helper's queue does the rest. The waits
+ * S_in starts at 1, S_out at 1. Each side re-arms the flag it waited on, in order on the queue that
+ * waited, before anything behind the wait: the rank's wait is also its packet's completion signal,
+ * decremented as it completes (RAD_WAIT_CONSUME); the helper stores S_in = 1 right behind its wait.
+ * The other side sets a flag only after a mark that follows that re-arm, so a set never meets a flag
+ * still set from the handshake before. (A re-arm on another queue is unordered with the wait: with
+ * the copy-out on its own stream and the S_out re-arm in it, a stress run read previous handshakes'
+ * partials.) The rank's part is one dispatch and one queue wait a routed layer; the helper's queue
+ * does the rest. The waits
  * are queue-level (rad_stream_wait_value), so neither side depends on which thread issued first: an
  * event wait binds to the last record issued and would pass on a previous handshake's. Each flag
  * lives in the memory of the box it publishes (S_in and the inbox in the helper's VRAM, S_out and
@@ -41,8 +44,9 @@
  * card-local event: its writes cross the helper's link, and a link in its idle power state (ASPM L1)
  * takes ~200 us to wake (measured: E-01a). On the rank's own queue that stall held every op behind
  * it, ~8 ms a step at 5 agents; beside it, the rank's queue meets the helper only at its wait.
- * RADIANCE_HELPER_KEEPALIVE keeps the link awake instead (a sleeping kernel on the helper that reads
- * host memory), which also takes the wake out of the round trip.
+ * The link keep-alive (on by default; RADIANCE_HELPER_KEEPALIVE=0 turns it off) keeps the link awake
+ * (a sleeping kernel on the helper that reads host memory every few microseconds), which takes the
+ * wake out of the round trip; with both, K = 1 is within +3 % of K = 0 at c1-c8 and 5 x 100K.
  *
  * Passes taller than kHelperMaxRows rows skip the link (E-01f is the prefill path), as does any pass
  * on a rank that is not paired with a helper. */
@@ -175,7 +179,7 @@ private:
 }  /* namespace rad */
 
 /* helper.hip's launchers (stubs returning -1 in a build without HIP). */
-/* The rank's half of a handshake in one dispatch: re-arm S_out, the copy-out, mark S_in. */
+/* The rank's half of a handshake in one dispatch: the copy-out, then mark S_in (`s_out` unused). */
 extern "C" int rad_hl_send_launch(uint8_t* inbox, uint64_t* s_in, uint64_t* s_out, const rad::HelperSeg* seg,
                                   int n_seg, uint32_t rows, uint64_t* ctr, uint32_t layer, uint32_t out_row,
                                   rad::HelperStamp* stamps, void* stream);
