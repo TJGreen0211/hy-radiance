@@ -150,15 +150,18 @@ int HelperLink::open(const Opts& o) {
         close();
         return RAD_E_DEVICE;
     }
-    RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); stand-in op (E-01a), copy-out "
+    RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); %s, copy-out "
              "%s%s%s%s%s",
              o.index, o.helper_dev, dev_pci_address(o.helper_dev).c_str(), o.rank, o.rank_dev,
+             o.ops && o.ops->ready() ? "computes its band's experts (E-01d)" : "stand-in op (E-01a)",
              o.side ? "on its own stream" : "on the rank's queue",
              o.check ? ", partials checked" : "", o.stress ? ", stress delays" : "",
              o.probe ? ", probe: the rank waits right after its mark" : "", o.timing ? ", timed" : "");
     if (o.keepalive) RAD_INFO("expert helper %d: link keep-alive on (a sleeping kernel reads host memory)", o.index);
     return RAD_OK;
 }
+
+bool HelperLink::computes() const { return o_.ops && o_.ops->ready(); }
 
 void HelperLink::helper_main() {
     if (rad_dev_set(o_.helper_dev) < 0 || rad_stream_create(&hs_, 0) < 0) {
@@ -194,7 +197,9 @@ void HelperLink::helper_main() {
             const uint64_t delay = o_.stress && rng() % 8u == 0 ? ticks_us * (rng() % 200u) : 0;
             rc = rad_stream_wait_value(hs_, s_in_, 0, ~0ull, RAD_WAIT_EQ);
             if (rc >= 0) rc = rad_hl_rearm_launch(s_in_, s_in_ + 1, hs_);
-            if (rc >= 0) rc = rad_hl_standin_launch(inbox_, outbox_, n, delay, helper_cnt_, hs_);
+            if (rc >= 0)
+                rc = computes() ? o_.ops->issue(hs_, inbox_, outbox_, (uint32_t)kHelperOutRowMax)
+                                : rad_hl_standin_launch(inbox_, outbox_, n, delay, helper_cnt_, hs_);
             if (rc >= 0) rc = rad_hl_mark_launch(s_out_, 0, hs_);
         }
         if (rc >= 0) rc = rad_event_record(ev[head % ev.size()], hs_);
@@ -210,6 +215,9 @@ void HelperLink::helper_main() {
         RAD_ERR("expert helper %d: the helper's queue failed after handshake %llu: %s", o_.index,
                 (unsigned long long)n, rad_dev_last_error());
     }
+    /* With the real op the queue stays parked on its next wait at close (see close()): the
+     * events behind the handshakes issued ahead stay queued, so they are left, not destroyed. */
+    if (computes()) return;
     (void)rad_stream_sync(hs_);
     for (RadEvent e : ev) if (e) rad_event_destroy(e);
 }
@@ -257,7 +265,7 @@ int HelperLink::recv(RadStream s, int layer) {
     RAD_TRY(rad_stream_wait_value(s, s_out_, 0, ~0ull, RAD_WAIT_EQ | RAD_WAIT_AGENT | RAD_WAIT_CONSUME));
     if (o_.timing && rad_hl_stamp_launch(stamps_, 2, ctr_, s) < 0) return RAD_E_DEVICE;
     /* S_out is re-armed by the next copy-out, ahead of its S_in mark (hl_send). */
-    if (o_.check &&
+    if (o_.check && !computes() &&
         rad_hl_check_launch(outbox_, (uint32_t)pend_rows_, (uint32_t)pend_out_, ctr_, rank_cnt_, s) < 0)
         return RAD_E_DEVICE;
     return RAD_OK;
@@ -332,25 +340,60 @@ std::string HelperLink::report() {
 
 void HelperLink::close() {
     if (!open_) return;
-    if (th_.joinable()) {
+    /* The real op: the helper's queue holds the handshakes issued ahead, parked on the next wait.
+     * Released, the first of them stopped mid-kernel for good (an open E-01d issue), so the queue
+     * is left parked and nothing its packets read is freed: the boxes, the marks and the ops'
+     * buffers stay until the process exits. A helper belongs to one engine for the process's life
+     * in this version (E-01 D11). */
+    if (computes() && th_.joinable()) {
+        stop_.store(true, std::memory_order_release);
+        if (ka_.joinable()) ka_.join();
+        th_.join();
         if (started_.load()) RAD_INFO("%s", report().c_str());
+        RAD_INFO("expert helper %d: its queue is left parked on its next wait, with its buffers, until "
+                 "the process exits", o_.index);
+        open_ = false;
+        return;
+    }
+    if (th_.joinable()) {
         stop_.store(true, std::memory_order_release);
         /* A queue parked on a wait for a handshake that will not come: with the stop word set the
          * helper's re-arms skip, so every queued wait passes (the stand-ins then count wrong
          * headers, after the report above). */
+        /* The releasing stream lives until the helper's queue has drained: destroying a queue
+         * remaps the card's queues, which preempts the helper's queue mid-kernel, and a released
+         * chain never finished (E-01d). */
+        /* The keep-alive's queue goes first, while the helper's queue is still parked on its wait:
+         * a queue destroyed while the helper's ran a released chain stopped that chain mid-kernel
+         * for good (E-01d). */
+        if (ka_.joinable()) ka_.join();
+        RadStream t = nullptr;
         if (s_in_) {
-            RadStream t = nullptr;
             if (rad_dev_set(o_.helper_dev) >= 0 && rad_stream_create(&t, 0) >= 0) {
                 (void)rad_hl_mark_launch(s_in_ + 1, 1, t);   /* the stop word: re-arms skip */
                 (void)rad_hl_mark_launch(s_in_, 0, t);
                 (void)rad_stream_sync(t);
-                rad_stream_destroy(t);
             }
         }
         th_.join();
         if (ka_.joinable()) ka_.join();
+        /* The queue's last packets are the handshakes the thread issued ahead, released above: with
+         * the real op each reads the ops' buffers, which are freed after this close, so wait until
+         * an event behind all of them has completed (the thread's own sync did not cover them). */
+        if (hs_ && rad_dev_set(o_.helper_dev) >= 0) {
+            RadEvent done = nullptr;
+            if (rad_event_create(&done) >= 0) {
+                if (rad_event_record(done, hs_) >= 0)
+                    for (int i = 0; i < 20000 && rad_event_query(done) == 0; ++i) nap_us(500);
+                rad_event_destroy(done);
+            }
+        }
+        /* The counters last: report() opens a stream on the helper card, and a queue created or
+         * destroyed beside the parked helper queue stalled the chains its release then ran. */
+        if (started_.load()) RAD_INFO("%s", report().c_str());
         if (hs_) rad_stream_destroy(hs_);
         hs_ = nullptr;
+        if (t) rad_stream_destroy(t);
     }
     if (ka_.joinable()) { stop_.store(true); ka_.join(); }
     if (rad_dev_set(o_.helper_dev) >= 0) {

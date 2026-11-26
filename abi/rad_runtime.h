@@ -1078,6 +1078,12 @@ int rad_helper_recv(RadCtx* c, int layer);
  * drop those experts' slots; one that cannot must fail the step rather than compute them too.
  * The words are on this rank's card and fixed while the engine runs. Additive export. */
 const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows);
+/* The helper's partial for `layer` on a pass of `rows` rows: bf16 [rows, out_row_bytes / 2], the
+ * sum over the experts it computed for this rank's tokens, valid on this rank's queue after
+ * rad_helper_recv; null on a rank paired with no helper, on a pass the link does not serve, and
+ * while the helper runs the stand-in. Another card writes it: a kernel reads it at system scope.
+ * Additive export. */
+const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

@@ -5855,6 +5855,7 @@ int Engine::build_vocab_view() {
 
 }  /* namespace rad */
 
+#ifndef RAD_LOADER_INTERNALS_TEST
 namespace rad {
 
 /* --expert-helpers: resolve each entry to a card, check it, open its link and attach the link to
@@ -5931,6 +5932,9 @@ int Engine::resolve_helpers() {
 int Engine::open_helpers() {
     if (helper_cards_.empty()) return RAD_OK;
     const std::vector<int>& cards = helper_cards_;
+    /* The band, its masks and its experts on the helper (with the ops that read them) before any
+     * link starts issuing. */
+    RAD_TRY(build_helper_band());
     auto env_on = [](const char* k) {
         const char* v = std::getenv(k);
         return v && *v && std::strcmp(v, "0") != 0;
@@ -5951,6 +5955,7 @@ int Engine::open_helpers() {
         o.keepalive = true;
         if (const char* v = std::getenv("RADIANCE_HELPER_KEEPALIVE"); v && !std::strcmp(v, "0")) o.keepalive = false;
         if (const char* v = std::getenv("RADIANCE_HELPER_SIDE"); v && !std::strcmp(v, "0")) o.side = false;
+        o.ops = helper_ops_ && helper_ops_->ready() ? helper_ops_.get() : nullptr;
         auto link = std::make_unique<HelperLink>();
         if (const int rc = link->open(o); rc < 0) {
             RAD_ERR("--expert-helpers: helper %zu (device %d) could not be brought up", h, cards[h]);
@@ -5959,7 +5964,6 @@ int Engine::open_helpers() {
         r.ctx.helper_attach(link.get());
         helpers_.push_back(std::move(link));
     }
-    RAD_TRY(build_helper_band());
     (void)rad_dev_set(ranks_[0]->device);
     return RAD_OK;
 }
@@ -6060,7 +6064,6 @@ int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
         }
     struct Item { int64_t off, bytes; int layer, expert; };
     std::vector<Item> items;
-    int64_t total = 0;
     for (int l = 0; l < n_layer; ++l)
         for (int e = 0; e < n_expert; ++e) {
             if (!((band[(size_t)l * words + (size_t)(e / 32)] >> (e % 32)) & 1u)) continue;
@@ -6071,51 +6074,93 @@ int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
                 return RAD_E_INVAL;
             }
             items.push_back({ (int64_t)(g->base + (uint64_t)e * g->stride), (int64_t)g->unit_bytes, l, e });
-            total += align_up((int64_t)g->unit_bytes, RAD_ALIGN_UNIT);
         }
     if (items.empty()) return RAD_OK;
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.off < b.off; });
+    /* The ops: libhalo's rows, and the geometry from the container (gate_up [2F, n_embd]). */
+    const RadFile::ExpertGroup* g0 = file_->group_for_layer(items[0].layer);
+    const RadFileEntry& gu0 = file_->expert_entry(*g0, items[0].expert, 0);
+    HelperGeom geo;
+    geo.n_layer = n_layer;
+    geo.n_expert = n_expert;
+    geo.n_embd = (int)gu0.shape[1];
+    geo.ff = (int)(gu0.shape[0] / 2);
+    geo.top_k = (int)meta_.n_expert_used;
+    if (!file_->get_f("swiglu_limit", &geo.limit)) {
+        const char* v = file_->get_s("swiglu_limit", nullptr);
+        geo.limit = v ? std::atof(v) : 0.0;
+    }
+    helper_ops_ = std::make_unique<HelperOps>();
+    RAD_TRY(helper_ops_->open(rad_home_file(cfg_.radiance_home, "kernels/libhalo.so"), geo));
+    int64_t eb[4] = {};
+    RAD_TRY(helper_ops_->expert_bytes(*file_, items[0].layer, items[0].expert, eb));
+    int64_t per = 0;
+    for (int64_t b : eb) per += align_up(b, RAD_ALIGN_UNIT);
+    const int64_t total = per * (int64_t)items.size();
     const uint64_t t0 = rad_mono_ns();
     const int dev = helper_cards_[0];
     RAD_TRY(rad_dev_set(dev));
     helper_slab_ = rad_dev_alloc(total, RAD_MEM_DEVICE);
     if (!helper_slab_) {
-        RAD_ERR("--expert-helpers: %s for %zu whole experts on the helper (device %d) failed: %s; "
+        RAD_ERR("--expert-helpers: %s for %zu relaid experts on the helper (device %d) failed: %s; "
                 "RADIANCE_HELPER_EXPERTS lowers the band", humanb(total).c_str(), items.size(), dev,
                 rad_dev_last_error());
         return RAD_E_NOMEM;
     }
     helper_slab_bytes_ = total;
-    helper_off_.assign((size_t)n_layer * n_expert, -1);
-    /* Two pinned buffers: one fills from the drive while the other's copy crosses the link. */
-    constexpr int64_t kStage = (int64_t)64 << 20;
-    void* stage[2] = { rad_dev_alloc(kStage, RAD_MEM_HOST_PINNED), rad_dev_alloc(kStage, RAD_MEM_HOST_PINNED) };
+    std::vector<std::vector<std::array<void*, 4>>> ptr(
+        (size_t)n_layer, std::vector<std::array<void*, 4>>((size_t)n_expert, std::array<void*, 4>{}));
+    /* Relaid on the host by the rows' own hooks, a batch at a time into one of two pinned buffers,
+     * whose copy crosses the link while the next batch is relaid. */
+    const int64_t per_batch = std::max<int64_t>(1, ((int64_t)64 << 20) / per);
+    void* stage[2] = { rad_dev_alloc(per_batch * per, RAD_MEM_HOST_PINNED),
+                       rad_dev_alloc(per_batch * per, RAD_MEM_HOST_PINNED) };
     RadStream st = nullptr;
     int rc = stage[0] && stage[1] && rad_stream_create(&st, 0) == RAD_OK ? RAD_OK : RAD_E_NOMEM;
+    /* Every expert relays out to the same four sizes, so expert k of a batch sits at k * per. The
+     * hooks are pure host code; the batch's experts are relaid on several threads. */
+    const int nthr = std::max(1, std::min(12, (int)std::thread::hardware_concurrency()));
     int64_t at = 0;
     for (size_t i = 0, b = 0; i < items.size() && rc == RAD_OK; b ^= 1) {
-        /* as many experts as fit the buffer, read one by one, copied in one transfer each */
         uint8_t* buf = (uint8_t*)stage[b];
-        size_t j = i;
-        int64_t fill = 0;
-        while (j < items.size() && fill + items[j].bytes <= kStage) {
-            rc = file_->read_at(buf + fill, items[j].bytes, items[j].off);
-            if (rc != RAD_OK) break;
-            file_->drop_range(items[j].off, items[j].bytes);
-            fill += items[j].bytes;
-            ++j;
-        }
+        const size_t j = std::min(items.size(), i + (size_t)per_batch);
+        std::atomic<size_t> next{i};
+        std::atomic<int> bad{RAD_OK};
+        auto work = [&]() {
+            HelperExpertBufs bufs;
+            for (size_t k; (k = next.fetch_add(1)) < j && bad.load() == RAD_OK;) {
+                const int r = helper_ops_->relayout(*file_, items[k].layer, items[k].expert, &bufs);
+                if (r != RAD_OK) {
+                    RAD_ERR("--expert-helpers: relaying out layer %d expert %d failed (%s)", items[k].layer,
+                            items[k].expert, rad_strerror(r));
+                    bad.store(r);
+                    break;
+                }
+                int64_t o = (int64_t)(k - i) * per;
+                for (int q = 0; q < 4; ++q) {
+                    if ((int64_t)bufs.b[q].size() != eb[q]) { bad.store(RAD_E_SHAPE); break; }
+                    std::memcpy(buf + o, bufs.b[q].data(), bufs.b[q].size());
+                    o += align_up(eb[q], RAD_ALIGN_UNIT);
+                }
+            }
+        };
+        std::vector<std::thread> th;
+        for (int t = 1; t < nthr; ++t) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+        rc = bad.load();
         if (rc != RAD_OK) break;
-        if (j == i) { rc = RAD_E_SHAPE; break; }   /* an expert larger than the buffer */
-        /* the other buffer's copies were queued last round: wait for them before it refills */
-        rc = rad_stream_sync(st);
-        int64_t src = 0;
+        for (size_t k = i; k < j; ++k) file_->drop_range(items[k].off, items[k].bytes);
+        const int64_t fill = (int64_t)(j - i) * per;
+        rc = rad_stream_sync(st);   /* the other buffer's copy, queued last round */
+        if (rc == RAD_OK) rc = rad_memcpy_async((uint8_t*)helper_slab_ + at, buf, fill, st);
         for (size_t k = i; k < j && rc == RAD_OK; ++k) {
-            helper_off_[(size_t)items[k].layer * n_expert + items[k].expert] = at;
-            rc = rad_memcpy_async((uint8_t*)helper_slab_ + at, buf + src, items[k].bytes, st);
-            src += items[k].bytes;
-            at += align_up(items[k].bytes, RAD_ALIGN_UNIT);
+            uint8_t* base = (uint8_t*)helper_slab_ + at + (int64_t)(k - i) * per;
+            auto& p = ptr[(size_t)items[k].layer][(size_t)items[k].expert];
+            int64_t o = 0;
+            for (int q = 0; q < 4; ++q) { p[q] = base + o; o += align_up(eb[q], RAD_ALIGN_UNIT); }
         }
+        at += fill;
         i = j;
     }
     if (st) {
@@ -6124,15 +6169,18 @@ int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
     }
     for (void* p : stage) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (rc < 0) {
-        RAD_ERR("--expert-helpers: reading the band onto the helper failed (%s)", rad_strerror(rc));
+        RAD_ERR("--expert-helpers: putting the band on the helper failed (%s)", rad_strerror(rc));
         return rc;
     }
     const double s = (double)(rad_mono_ns() - t0) / 1e9;
-    decide("expert helper band", fmt("%zu whole experts, %s on device %d, read in %.1f s (%.2f GB/s)",
-                                     items.size(), humanb(total).c_str(), dev, s,
-                                     (double)total / 1e9 / (s > 0 ? s : 1)),
-           "as the container stores them; E-01d's ops read them");
-    return RAD_OK;
+    decide("expert helper band", fmt("%zu whole experts, relaid for libhalo, %s on device %d, in %.1f s",
+                                     items.size(), humanb(total).c_str(), dev, s),
+           fmt("n_embd %d, ff %d, top_k %d, SwiGLU limit %g", geo.n_embd, geo.ff, geo.top_k, geo.limit));
+    if (const char* v = std::getenv("RADIANCE_HELPER_STANDIN"); v && *v && std::strcmp(v, "0")) return RAD_OK;
+    rc = helper_ops_->build(dev, ptr);
+    if (rc < 0) RAD_ERR("--expert-helpers: the helper's ops could not be set up (%s)", rad_strerror(rc));
+    return rc;
 }
 
 }  /* namespace rad */
+#endif /* !RAD_LOADER_INTERNALS_TEST */

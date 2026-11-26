@@ -306,6 +306,7 @@ private:
     /* The band's whole experts on the helper card, as the container stores them (one contiguous
      * range an expert: ExpertGroup), and each one's offset in the slab, [n_layers][n_expert], -1
      * outside the band. E-01d's ops read them. */
+    std::unique_ptr<class HelperOps> helper_ops_;
     void* helper_slab_ = nullptr;
     int64_t helper_slab_bytes_ = 0;
     std::vector<int64_t> helper_off_;

@@ -376,6 +376,7 @@ public:
         hband_ = dev; hband_layers_ = n_layer; hband_words_ = words;
     }
     const void* helper_mask(int layer, int64_t rows) const;
+    const void* helper_partial(int layer, int64_t rows) const;
     /* Routed-layer issues while a band is set: masked, and kept whole because the pass was taller
      * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
     struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0; };

@@ -799,6 +799,13 @@ void Engine::close_helpers() {
     }
     for (void* m : helper_masks_) rad_dev_free(m, RAD_MEM_DEVICE);
     helper_masks_.clear();
+    /* The ops' buffers and the band stay with a computing helper's parked queue (HelperLink::close):
+     * its queued packets name them. */
+    if (helper_ops_ && helper_ops_->ready()) {
+        (void)helper_ops_.release();
+        helper_slab_ = nullptr;
+    }
+    helper_ops_.reset();
     if (helper_slab_) rad_dev_free(helper_slab_, RAD_MEM_DEVICE);
     helper_slab_ = nullptr;
     helper_off_.clear();

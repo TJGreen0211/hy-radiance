@@ -52,6 +52,7 @@
  * on a rank that is not paired with a helper. */
 #pragma once
 #include "rad_device.h"
+#include "helper_ops.h"
 
 #include <atomic>
 #include <cstdint>
@@ -106,6 +107,8 @@ public:
         bool timing = false;     /* stamps around the rank's wait */
         bool keepalive = false;  /* keep the helper's link out of its idle power state (ASPM L1) */
         bool side = true;        /* the copy-out on a stream of its own (else on the rank's queue) */
+        /* The helper's real op (helper_ops.h), ready before open; null runs the stand-in. */
+        class HelperOps* ops = nullptr;
     };
     HelperLink() = default;
     HelperLink(const HelperLink&) = delete;
@@ -118,6 +121,9 @@ public:
     /* Stops the thread (releasing a queue parked on a wait) and frees everything. */
     void close();
     bool on() const { return open_; }
+    /* The helper computes real partials (not the stand-in), into partial(): bf16 rows the gather adds. */
+    bool computes() const;
+    const void* partial() const { return outbox_; }
     int  rank() const { return o_.rank; }
     const Opts& opts() const { return o_; }
 
@@ -197,3 +203,11 @@ extern "C" int rad_hl_clock_khz(int device);
 /* One workgroup that sleeps for `us` of the card's clock, reading the pinned host word between
  * sleeps: a link transaction every few microseconds keeps the link out of L1. */
 extern "C" int rad_hl_keepalive_launch(const uint32_t* host_word, uint32_t us, void* stream);
+/* The expert helper's ops (helper_ops.h): the handshake's rows into fixed buffers, its slots' local
+ * experts and its layer's weight tables; then its partial's rows into the rank's outbox. */
+extern "C" int rad_hl_prep_launch(const uint8_t* inbox, uint8_t* xq, float* xs, int32_t* lid, float* lew,
+                                  const int32_t* remap, void* const* tabs_all, void** tabs_cur,
+                                  uint32_t* cur, uint32_t n_layer, uint32_t n_expert, uint32_t n_embd,
+                                  uint32_t s_bytes, uint32_t top_k, uint32_t n_tab, void* stream);
+extern "C" int rad_hl_put_launch(const uint16_t* part, uint8_t* outbox, const uint32_t* cur, uint32_t row_bytes,
+                                 uint32_t out_row_max, void* stream);

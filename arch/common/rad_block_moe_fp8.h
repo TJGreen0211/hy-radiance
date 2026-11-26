@@ -1988,7 +1988,8 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
             { w.ids, r0, k * 4 },                               /* i32 */
             { w.ew, r0, k * (c.sigmoid_router ? 4 : 2) },       /* f32, or bf16 */
         };
-        (void)rad_helper_send(c_, layer, hp, 4, rows, g.n_embd * 4);
+        /* the partial comes back as bf16 rows (rad_helper_partial) */
+        (void)rad_helper_send(c_, layer, hp, 4, rows, g.n_embd * 2);
     }
 
     /* The grouped GEMMs. Each table is the first handle of its run and its length; runs are
@@ -2153,6 +2154,14 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     /* The expert helper's partial (rad_helper_send above): the rank's queue waits for it here,
      * behind its own experts and the shared arm, which are the window the helper overlaps. */
     (void)rad_helper_recv(c_, layer);
+    /* The helper's partial over the experts this rank dropped (rad_helper_mask), bf16 [rows,
+     * n_embd]: the quantising gather adds it to the routed sum (its `addend`). Only that gather
+     * takes it; a pass that would sum elsewhere fails rather than lose the helper's experts. */
+    const void* hpart = rad_helper_partial(c_, layer, rows);
+    if (hpart && (!gather_q8 || op_combine || gather_taken(g, T, gather_out_rows, gather_out_rows6))) {
+        (void)rad_step_fail(c_, "expert helper: this layer's gather takes no helper partial");
+        return;
+    }
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
     if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
@@ -2162,7 +2171,8 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                               : (gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE),
                     gather_q8 ? brow_slice(w.sum.s8, r0, rows, g.n_embd / w.sum.g8)
                               : (gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE),
-                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd),
+                    hpart ? praw2(hpart, RAD_BF16, rows, g.n_embd) : RAD_NONE);
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);

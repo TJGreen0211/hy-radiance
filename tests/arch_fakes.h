@@ -646,6 +646,11 @@ extern "C" int rad_helper_recv(RadCtx* c, int layer) { (void)c; (void)layer; ret
  * `fake_helper_mask_rows` rows (the link's rule); null otherwise, as with no helper. */
 inline const void* fake_helper_mask = nullptr;
 inline int64_t     fake_helper_mask_rows = 64;
+inline const void* fake_helper_partial = nullptr;
+extern "C" const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows) {
+    (void)c; (void)layer;
+    return rows <= fake_helper_mask_rows ? fake_helper_partial : nullptr;
+}
 extern "C" const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
     (void)c; (void)layer;
     return rows <= fake_helper_mask_rows ? fake_helper_mask : nullptr;

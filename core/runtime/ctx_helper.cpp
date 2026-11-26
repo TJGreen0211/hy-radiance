@@ -37,6 +37,15 @@ const void* Ctx::helper_mask(int layer, int64_t rows) const {
     return hband_ + (size_t)layer * (size_t)hband_words_;
 }
 
+/* The outbox, where the paired helper's ops write their partial; the same passes as the mask. */
+const void* Ctx::helper_partial(int layer, int64_t rows) const {
+    (void)layer;
+    if (!helper_ || !helper_->on() || !helper_->computes() || lane_ != 0 || rows <= 0 ||
+        rows > kHelperMaxRows)
+        return nullptr;
+    return helper_->partial();
+}
+
 int Ctx::helper_recv(int layer) {
     if (!helper_ || !helper_->on() || lane_ != 0) return RAD_OK;
     const int rc = helper_->recv(cur_stream(), layer);
