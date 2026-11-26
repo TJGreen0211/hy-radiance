@@ -160,7 +160,9 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
 extern "C" int64_t rad_xp_behind(int device);
 /* A queue-level wait on a 64-bit word (no kernel spins): the stream stops at this point until
  * `*addr & mask` compares to `value` as `cond` says (RAD_WAIT_EQ or RAD_WAIT_GE, signed), then
- * acquires at system scope. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
+ * acquires at agent scope only: what the wait publishes must be uncached memory (or pinned host
+ * memory the card does not cache), since a system-scope acquire, which would invalidate the card's
+ * L2, is deliberately not taken. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
  * barrier-AND packet on the word; the barrier-value packet that compares against anything else is
  * an AQL extension its queues do not take) and refuses the rest with RAD_E_UNSUPPORTED.
  *

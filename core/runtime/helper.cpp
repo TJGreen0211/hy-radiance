@@ -25,6 +25,7 @@ extern "C" int rad_hl_check_launch(const uint8_t*, uint32_t, uint32_t, const uin
 }
 extern "C" int rad_hl_init_launch(rad::HelperCount*, void*) { return -1; }
 extern "C" int rad_hl_clock_khz(int) { return -1; }
+extern "C" int rad_hl_keepalive_launch(const uint32_t*, uint32_t, void*) { return -1; }
 #endif
 
 namespace rad {
@@ -113,6 +114,33 @@ int HelperLink::open(const Opts& o) {
         rad_stream_destroy(t);
         if (rc < 0) return fail("the rank card's boxes could not be cleared");
     }
+    if (rad_stream_create(&side_, 0) < 0 || rad_event_create_local(&side_ev_) < 0)
+        return fail("no copy-out stream on the rank card");
+    if (o.keepalive) {
+        RAD_TRY(rad_dev_set(o.helper_dev));
+        ka_word_ = rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
+        if (!ka_word_) return fail("no pinned word for the link keep-alive");
+        std::memset(ka_word_, 0, 64);
+        ka_ = std::thread([this] {
+            if (rad_dev_set(o_.helper_dev) < 0) return;
+            RadStream ks = nullptr;
+            if (rad_stream_create(&ks, 0) < 0) return;
+            /* 2 ms kernels back to back, two queued, polled (no host wait: see helper.h) */
+            RadEvent e[2] = { nullptr, nullptr };
+            for (RadEvent& x : e) (void)rad_event_create(&x);
+            for (uint64_t k = 0; !stop_.load(std::memory_order_acquire); ++k) {
+                RadEvent& x = e[k % 2];
+                while (k >= 2 && rad_event_query(x) == 0 && !stop_.load(std::memory_order_acquire)) nap_us(500);
+                if (rad_hl_keepalive_launch(static_cast<const uint32_t*>(ka_word_), 2000, ks) < 0 ||
+                    rad_event_record(x, ks) < 0)
+                    break;
+            }
+            (void)rad_stream_sync(ks);
+            for (RadEvent x : e) if (x) rad_event_destroy(x);
+            rad_stream_destroy(ks);
+        });
+        RAD_TRY(rad_dev_set(o.rank_dev));
+    }
     open_ = true;
     th_ = std::thread([this] { helper_main(); });
     while (!started_.load(std::memory_order_acquire) && thread_rc_.load() == 0) nap_us(100);
@@ -122,10 +150,12 @@ int HelperLink::open(const Opts& o) {
         close();
         return RAD_E_DEVICE;
     }
-    RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); stand-in op (E-01a)%s%s%s%s",
+    RAD_INFO("expert helper %d: card %d (%s) paired with rank %d (card %d); stand-in op (E-01a), copy-out "
+             "on its own stream%s%s%s%s",
              o.index, o.helper_dev, dev_pci_address(o.helper_dev).c_str(), o.rank, o.rank_dev,
              o.check ? ", partials checked" : "", o.stress ? ", stress delays" : "",
              o.probe ? ", probe: the rank waits right after its mark" : "", o.timing ? ", timed" : "");
+    if (o.keepalive) RAD_INFO("expert helper %d: link keep-alive on (a sleeping kernel reads host memory)", o.index);
     return RAD_OK;
 }
 
@@ -193,8 +223,12 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
         if ((rng_rank_ >> 8) % 64u == 0) nap_us((int64_t)((rng_rank_ >> 16) % 300u));
     }
     const uint64_t n = n_rank_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
-                           o_.timing ? stamps_ : nullptr, s) < 0) {
+    /* The copy-out beside the rank's queue, behind everything issued there so far (the quantiser
+     * and the router that wrote what it copies). Nothing overwrites those rows before the rank's
+     * wait on this handshake, which follows the copy. */
+    if (rad_event_record(side_ev_, s) < 0 || rad_event_wait(side_, side_ev_) < 0 ||
+        rad_hl_send_launch(inbox_, s_in_, s_out_, seg, n_seg, (uint32_t)rows, ctr_, (uint32_t)layer, (uint32_t)out_row,
+                           o_.timing ? stamps_ : nullptr, side_) < 0) {
         RAD_ERR("expert helper %d: the copy-out of handshake %llu could not be issued", o_.index,
                 (unsigned long long)n);
         return RAD_E_DEVICE;
@@ -304,15 +338,23 @@ void HelperLink::close() {
             }
         }
         th_.join();
+        if (ka_.joinable()) ka_.join();
         if (hs_) rad_stream_destroy(hs_);
         hs_ = nullptr;
     }
+    if (ka_.joinable()) { stop_.store(true); ka_.join(); }
     if (rad_dev_set(o_.helper_dev) >= 0) {
         if (inbox_) rad_dev_free_uncached(inbox_);
         if (s_in_) rad_dev_free_uncached(s_in_);
         if (helper_cnt_) rad_dev_free(helper_cnt_, RAD_MEM_DEVICE);
     }
+    if (ka_word_ && rad_dev_set(o_.helper_dev) >= 0) rad_dev_free(ka_word_, RAD_MEM_HOST_PINNED);
+    ka_word_ = nullptr;
     if (rad_dev_set(o_.rank_dev) >= 0) {
+        if (side_) { (void)rad_stream_sync(side_); rad_stream_destroy(side_); }
+        if (side_ev_) rad_event_destroy(side_ev_);
+        side_ = nullptr;
+        side_ev_ = nullptr;
         if (outbox_) rad_dev_free_uncached(outbox_);
         if (s_out_) rad_dev_free_uncached(s_out_);
         if (rank_cnt_) rad_dev_free(rank_cnt_, RAD_MEM_DEVICE);

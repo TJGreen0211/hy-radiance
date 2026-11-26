@@ -1538,7 +1538,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
  * AMD barrier-value packet, which compares against any value, is an AQL extension this backend's
  * queues do not take on gfx1100 or gfx1201 (the queue faults with an invalid packet format), so
  * value waits are built from zero waits and resets (core/runtime/helper.h). Ordered like a
- * barrier; it acquires at system scope, since the word's writer is another card or the host. */
+ * barrier; it acquires at agent scope only (see rad_stream_wait_value). */
 int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, int cond) {
     Stream* s = ours(rs);
     if (!s || !addr || ((uintptr_t)addr & 7u)) {
@@ -1561,7 +1561,9 @@ int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, 
     hsa_signal_t dep;
     dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
     note_value_word(dep.handle);
-    return barrier(s, dep, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE);
+    /* Agent scope: what the wait publishes is uncached memory (device.h), which no cache holds, and
+     * a system-scope acquire would invalidate the card's L2 at every handshake. */
+    return barrier(s, dep, hsa_signal_t{0}, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE);
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {

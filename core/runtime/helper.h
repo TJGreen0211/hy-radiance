@@ -37,6 +37,13 @@
  * issued by its own thread, which runs a bounded distance ahead of the rank and polls (never blocks
  * in a host wait: on an idle server that would read as a stalled device to the stuck-exit watch).
  *
+ * The copy-out runs on a stream of its own on the rank's card, ordered behind the quantiser by a
+ * card-local event: its writes cross the helper's link, and a link in its idle power state (ASPM L1)
+ * takes ~200 us to wake (measured: E-01a). On the rank's own queue that stall held every op behind
+ * it, ~8 ms a step at 5 agents; beside it, the rank's queue meets the helper only at its wait.
+ * RADIANCE_HELPER_KEEPALIVE keeps the link awake instead (a sleeping kernel on the helper that reads
+ * host memory), which also takes the wake out of the round trip.
+ *
  * Passes taller than kHelperMaxRows rows skip the link (E-01f is the prefill path), as does any pass
  * on a rank that is not paired with a helper. */
 #pragma once
@@ -93,6 +100,7 @@ public:
         bool stress = false;     /* random issue delays on both threads and device delays on the helper */
         bool probe  = false;     /* the rank waits right after its mark: times the round trip itself */
         bool timing = false;     /* stamps around the rank's wait */
+        bool keepalive = false;  /* keep the helper's link out of its idle power state (ASPM L1) */
     };
     HelperLink() = default;
     HelperLink(const HelperLink&) = delete;
@@ -151,7 +159,14 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<int>  thread_rc_{0};
     std::atomic<uint64_t> n_helper_{0};   /* handshakes the helper has issued */
-    RadStream         hs_ = nullptr;      /* the helper's queue; report() copies on it too */
+    RadStream         hs_ = nullptr;      /* the helper's queue */
+    /* rank card: the copy-out's own stream, behind a card-local event on the rank's stream, so a
+     * copy that waits for the helper's link to wake never holds the rank's queue */
+    RadStream         side_ = nullptr;
+    RadEvent          side_ev_ = nullptr;
+    /* the keep-alive: its thread, stream and a pinned word its kernel reads */
+    std::thread       ka_;
+    void*             ka_word_ = nullptr;
     std::atomic<bool> report_busy_{false};
     double            khz_rank_ = 0.0;
 };
@@ -174,3 +189,6 @@ extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_
                                    rad::HelperCount* cnt, void* stream);
 extern "C" int rad_hl_init_launch(rad::HelperCount* cnt, void* stream);
 extern "C" int rad_hl_clock_khz(int device);
+/* One workgroup that sleeps for `us` of the card's clock, reading the pinned host word between
+ * sleeps: a link transaction every few microseconds keeps the link out of L1. */
+extern "C" int rad_hl_keepalive_launch(const uint32_t* host_word, uint32_t us, void* stream);

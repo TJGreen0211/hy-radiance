@@ -30,8 +30,8 @@ struct SendArgs {
  * S_out = 0 from meeting a late re-arm, since the helper writes it only after it sees this mark.
  * Each part is `rows` packed rows, one contiguous range into the inbox, which is the helper's
  * uncached VRAM across the link; 16-byte stores where every range allows (a narrow store into
- * uncached peer memory is a link transaction of its own). Every lane fences at system scope before
- * the barrier, so the mark, stored after it with a system-scope release, cannot overtake a byte. */
+ * uncached peer memory is a link transaction of its own). Every lane waits for its stores before the
+ * barrier, so the mark, stored after it, cannot overtake a byte. */
 __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
     const uint32_t tid = threadIdx.x, nth = blockDim.x;
     if (tid == 0) {
@@ -64,6 +64,9 @@ __global__ __launch_bounds__(512) void hl_send(SendArgs a) {
                 reinterpret_cast<uint32_t*>(dst)[k] = reinterpret_cast<const uint32_t*>(src)[k];
         }
     }
+    /* A system-scope release, though the inbox is uncached memory: another card's uncached VRAM
+     * is written through this card's L2, and with only an agent-scope fence the helper read stale
+     * inbox headers and the rank stale partials by the million (E-01a, v3). */
     __threadfence_system();
     __syncthreads();
     if (tid == 0) __hip_atomic_store(a.s_in, 0ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -117,7 +120,7 @@ __global__ void hl_standin(const uint8_t* inbox, uint8_t* outbox, uint64_t n, ui
     const uint64_t w = (uint64_t)rows * out_row / 16u;
     const uint4 v = make_uint4(0u, 0u, 0u, (uint32_t)n);
     for (uint64_t k = tid; k < w; k += nth) reinterpret_cast<uint4*>(outbox)[k] = v;
-    __threadfence_system();
+    __threadfence_system();   /* the rank's uncached VRAM is written through this card's L2 */
 }
 
 /* Timing stamps around the rank's wait, in the slot of the current handshake (the rank's count). */
@@ -163,6 +166,16 @@ __global__ void hl_init(HelperCount* c) {
     c->last = 0;
     c->checked = 0;
     c->pad[0] = c->pad[1] = c->pad[2] = 0;
+}
+
+__global__ void hl_keepalive(const volatile uint32_t* host_word, uint64_t ticks) {
+    const uint64_t t0 = (uint64_t)wall_clock64();
+    uint32_t acc = 0;
+    while ((uint64_t)wall_clock64() - t0 < ticks) {
+        acc += host_word[0];
+        __builtin_amdgcn_s_sleep(64);
+    }
+    if (acc == 0x9e3779b9u) const_cast<uint32_t*>(host_word)[1] = acc;
 }
 
 constexpr int kGrid = 32, kBlock = 256;
@@ -231,6 +244,16 @@ extern "C" int rad_hl_check_launch(const uint8_t* outbox, uint32_t rows, uint32_
 
 extern "C" int rad_hl_init_launch(rad::HelperCount* cnt, void* stream) {
     hipLaunchKernelGGL(hl_init, dim3(1), dim3(1), 0, (hipStream_t)stream, cnt);
+    return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" int rad_hl_keepalive_launch(const uint32_t* host_word, uint32_t us, void* stream) {
+    int dev = 0, khz = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess || khz <= 0)
+        khz = 100000;
+    hipLaunchKernelGGL(hl_keepalive, dim3(1), dim3(32), 0, (hipStream_t)stream, host_word,
+                       (uint64_t)khz / 1000u * us);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
