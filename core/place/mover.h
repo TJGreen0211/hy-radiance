@@ -823,6 +823,8 @@ private:
          * slab slot and left there. Eviction is bookkeeping (kind Evict): re-tier to SSD, free
          * the slot, publish null — the container is ground truth. */
         bool    hot = false;
+        /* MoveUnit::helper_only (E-01h): no slot anywhere; published at alone_. */
+        bool    helper_only = false;
     };
 
     /* One weight class's memory. Budgeted slots sit at a fixed stride from one base in the
@@ -955,6 +957,12 @@ private:
     char*    windows_ = nullptr;
     int      n_windows_ = 0;
     char*    calm_ = nullptr;      /* zeroed: dummy table entries read zeros, not NaN */
+    /* Zeroed, as large as the largest helper_only unit: their table entries (E-01h). The passes
+     * that route to one drop it for the helper, so no kernel reads it; a dead row that did would
+     * read zeros. */
+    char*    alone_ = nullptr;
+    char*    alone_dev_ = nullptr;
+    int64_t  alone_units_ = 0;
     int      win_next_ = 0;
     std::vector<RadEvent> win_ev_;
     std::vector<uint8_t>  win_rec_;

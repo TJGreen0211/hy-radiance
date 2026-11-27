@@ -297,6 +297,12 @@ private:
      * the band (E-01 D7) before the links open. */
     std::vector<int> helper_cards_;
     int64_t helper_room_ = 0, helper_max_ = -1;
+    /* E-01h: the band's units, first in rank order, that keep their pooled copies (PlanInput::
+     * helper_keep); -1 all of them. helper_keep_why_ says why, for the startup report. */
+    int64_t helper_keep_ = -1;
+    int64_t helper_relief_ = 0, helper_share_ = 0;   /* helper-only band experts; a rank's share of one */
+    int64_t helper_relief(const WeightFootprint& wf) const;
+    std::string helper_keep_why_;
     int resolve_helpers();
     /* The band's drop masks (rad_helper_mask), one table on each rank's card, [n_layers][words]
      * u32; built in open_helpers from the plans, which must agree on every rank. */

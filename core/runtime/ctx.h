@@ -383,6 +383,11 @@ public:
     void helper_tall(int mode, int64_t rows = 0) { htall_ = mode; htall_rows_ = rows; }
     int  helper_tall() const { return htall_; }
     const void* helper_mask(int layer, int64_t rows) const;
+    /* E-01h: the layers whose band holds units this rank keeps no copy of (MoveUnit::helper_only),
+     * set at bringup on every rank. On such a layer a pass the helper does not serve has nothing
+     * to compute them from, so rad_helper_mask fails its step (helper_mask_or_fail). */
+    void helper_alone(std::vector<uint8_t> layers) { halone_ = std::move(layers); }
+    const void* helper_mask_or_fail(int layer, int64_t rows);
     const void* helper_partial(int layer, int64_t rows) const;
     /* Routed-layer issues while a band is set: masked, and kept whole because the pass was taller
      * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
@@ -786,6 +791,7 @@ private:
     const uint32_t* hband_ = nullptr;
     int             hband_layers_ = 0, hband_words_ = 0;
     mutable HelperMaskStats hmask_stats_;
+    std::vector<uint8_t> halone_;
     int             htall_ = 0;
     int64_t         htall_rows_ = 0;
     HelperLink*     helper_tall_ = nullptr;

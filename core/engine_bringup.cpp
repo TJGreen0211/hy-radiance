@@ -1925,6 +1925,10 @@ static int declare_ring_windows(KVManager& kv, const Program& prog) {
 }
 
 int Engine::plan() {
+    /* Expert helpers: which cards, and how many whole experts they take (the planner's band).
+     * Before the budget: a band the ranks keep no copy of takes no host room (E-01h). */
+    RAD_TRY(resolve_helpers());
+
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -2102,7 +2106,7 @@ int Engine::plan() {
          * Planner::plan takes first. A host-placed embedding has its own room
          * (Config::embedding_host_mib). */
         for (size_t i = 0; i < facts.size(); ++i) {
-            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
+            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20) + helper_relief(wfs[i]);
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
             facts[i].expert_floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
@@ -2239,7 +2243,7 @@ int Engine::plan() {
                 const int64_t add = align_up(draft_max, MiB) / MiB;
                 cfg_.host_pool_mib += add;
                 for (size_t i = 0; i < facts.size(); ++i) {
-                    int64_t room = cfg_.host_pool_mib * MiB;
+                    int64_t room = cfg_.host_pool_mib * MiB + helper_relief(wfs[i]);
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
                     facts[i].expert_floor = expert_vram_floor_draft_hosted(
@@ -2371,9 +2375,6 @@ int Engine::plan() {
         }
     }
 
-    /* Expert helpers: which cards, and how many whole experts they take (the planner's band). */
-    RAD_TRY(resolve_helpers());
-
     /* B-03: every rank's pinned host pool is allocated inside the configure below; the phase
      * runs from the first rank's configure to the loop's end. */
     const uint64_t t_pin = rad_mono_ns();
@@ -2434,6 +2435,7 @@ int Engine::plan() {
         in.host_backend = device_is_host();
         in.helper_bytes = helper_room_;
         in.helper_max = helper_max_;
+        in.helper_keep = helper_room_ > 0 ? helper_keep_ : -1;
         in.n_trunk_layers = (int32_t)meta_.n_layers;
         if (helper_room_ > 0 && file_)
             for (int32_t l = 0; l < (int32_t)meta_.n_layers; ++l) {
@@ -3996,7 +3998,7 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
 int Engine::load_weights() {
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
-    int64_t n_mapped = 0, mapped_bytes = 0;
+    int64_t n_mapped = 0, mapped_bytes = 0, n_alone = 0;
     /* Of the container's own bytes, what the mapped tier reads: left in the page cache. */
     int64_t mapped_kept = 0;
 
@@ -4234,6 +4236,14 @@ int Engine::load_weights() {
             }
 
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
+            /* E-01h: a band unit the helper alone holds has no bytes on this rank; its table
+             * entry is the mover's zeroed region, which nothing is copied into. */
+            if (const int32_t pu = r->plan.weight[i].unit;
+                pu >= 0 && (size_t)pu < r->plan.units.size() && r->plan.units[(size_t)pu].helper_only) {
+                w.ptr = slot ? slot->ptr : nullptr;
+                ++n_alone;
+                continue;
+            }
             if (!slot || !slot->ptr) {
                 /* A file-tier unit has no address until the mover stages it (spec §5.4). */
                 if (w.tier == Tier::SSD) continue;
@@ -4379,6 +4389,9 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
+    if (n_alone)
+        RAD_INFO("load: %lld weight(s) (summed over ranks) not read: the expert helper's band, "
+                 "which the ranks keep no copy of (E-01h)", (long long)n_alone);
     if (n_mapped)
         /* Summed over ranks, which map the same file, so under TP the resident bytes are this
          * divided by --tp; the message says so. */
@@ -5926,7 +5939,64 @@ int Engine::resolve_helpers() {
     }
     helper_max_ = -1;
     if (const char* v = std::getenv("RADIANCE_HELPER_EXPERTS"); v && *v) helper_max_ = std::atoll(v);
+    /* E-01h: the ranks keep no pooled copy of the band, only where every pass that can route to it
+     * is one the helper serves: the tall link on (prefill not off, not the timing bound, not the
+     * stand-in), the whole band its share, and no step taller than its rows. The startup stops if
+     * the tall link then fails to come up (open_helpers). RADIANCE_HELPER_HOST_KEEP=N keeps the
+     * copies of the band's first N units in rank order (its hottest), =all every one. */
+    helper_keep_ = 0;
+    helper_keep_why_.clear();
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    const char* sv = std::getenv("RADIANCE_HELPER_TALL_SHARE");
+    const char* st = std::getenv("RADIANCE_HELPER_STANDIN");
+    const char* kv = std::getenv("RADIANCE_HELPER_HOST_KEEP");
+    if (pv && (!std::strcmp(pv, "0") || !std::strcmp(pv, "drop")))
+        helper_keep_why_ = fmt("RADIANCE_HELPER_PREFILL=%s: the ranks compute the band on prefill", pv);
+    else if (sv && *sv && std::atof(sv) < 1.0)
+        helper_keep_why_ = fmt("RADIANCE_HELPER_TALL_SHARE=%s: the ranks compute part of the band on prefill", sv);
+    else if (st && *st && std::strcmp(st, "0"))
+        helper_keep_why_ = "RADIANCE_HELPER_STANDIN: the helper computes nothing";
+    else if (cfg_.max_tok > kHelperTallRows)
+        helper_keep_why_ = fmt("--max-num-batched-tokens %lld is over the prefill link's %d rows",
+                               (long long)cfg_.max_tok, kHelperTallRows);
+    else if (kv && !std::strcmp(kv, "all"))
+        helper_keep_why_ = "RADIANCE_HELPER_HOST_KEEP=all";
+    if (!helper_keep_why_.empty()) helper_keep_ = -1;
+    else if (kv && *kv) helper_keep_ = std::max<int64_t>(0, std::atoll(kv));
+    /* What the band leaves the host pool, a rank: its experts past the kept ones (helper_relief,
+     * at a rank's slot). The VRAM split's expert floor (what the pool cannot hold) counts it as
+     * room, so dropping the copies frees host memory, not the KV cache's VRAM. */
+    helper_relief_ = 0;
+    if (helper_keep_ >= 0 && helper_room_ > 0 && file_) {
+        int64_t lo = 0, hi = 0;
+        for (int32_t l = 0; l < (int32_t)meta_.n_layers; ++l) {
+            const RadFile::ExpertGroup* g = file_->group_for_layer(l);
+            if (!g || g->unit_bytes == 0) continue;
+            const int64_t w = align_up((int64_t)g->unit_bytes, RAD_ALIGN_UNIT);
+            lo = lo ? std::min(lo, w) : w;
+            hi = std::max(hi, w);
+        }
+        if (hi > 0) {
+            int64_t n = helper_room_ / hi;
+            if (helper_max_ >= 0) n = std::min(n, helper_max_);
+            n -= std::min(n, helper_keep_);
+            helper_relief_ = n;
+            helper_share_ = lo / std::max(cfg_.tp, 1);
+            RAD_INFO("expert helpers: the VRAM split counts the host pool %lld band experts with no "
+                     "copy on the ranks will not take (E-01h)", (long long)n);
+        }
+    }
     return RAD_OK;
+}
+
+/* The host pool a rank's helper-only band leaves (resolve_helpers): its count at the smaller of a
+ * rank's share of the smallest whole expert and the rank's largest expert slot. A rank's pooled
+ * slot can be under its share (planes a shard does not split), so the share alone overstates it
+ * and the pool comes up short. */
+int64_t Engine::helper_relief(const WeightFootprint& wf) const {
+    if (helper_relief_ <= 0) return 0;
+    const int64_t slot = wf.expert_unit_max > 0 ? std::min(helper_share_, wf.expert_unit_max) : helper_share_;
+    return helper_relief_ * slot;
 }
 
 int Engine::open_helpers() {
@@ -6006,6 +6076,40 @@ int Engine::open_helpers() {
                    "stager leaves them on the host (E-01f)");
     }
     hband_bits_.clear();
+
+    /* E-01h: the layers whose band has units with no copy on the ranks, on every rank (the plans
+     * agree, R4); a pass on one the helper does not serve fails its step (Ctx::helper_mask_or_fail).
+     * Only the tall link makes prefill such a pass, so without it the start stops here. */
+    const Plan& p0 = ranks_[0]->plan;
+    if (p0.helper_only_units > 0) {
+        if (!tall_links_) {
+            RAD_ERR("--expert-helpers: the ranks keep no copy of %lld of the band's experts, and the "
+                    "helper's prefill link is not up to compute them on prefill; "
+                    "RADIANCE_HELPER_HOST_KEEP=all keeps the copies", (long long)p0.helper_only_units);
+            return RAD_E_STATE;
+        }
+        for (auto& rp : ranks_) {
+            std::vector<uint8_t> alone((size_t)meta_.n_layers, 0);
+            for (const MoveUnit& mu : rp->plan.units)
+                if (mu.helper_only && mu.layer >= 0 && mu.layer < (int32_t)alone.size())
+                    alone[(size_t)mu.layer] = 1;
+            rp->ctx.helper_alone(std::move(alone));
+        }
+        int64_t bytes = 0;
+        for (auto& rp : ranks_) bytes += rp->plan.helper_only_bytes;
+        decide("expert helpers' host copies",
+               fmt("none of %lld of the band's experts: %s of pinned host pool not taken (summed over ranks)",
+                   (long long)p0.helper_only_units, humanb(bytes).c_str()),
+               helper_keep_ > 0 ? fmt("the band's first %lld (its hottest) keep theirs "
+                                      "(RADIANCE_HELPER_HOST_KEEP); the rest are the helper's alone, "
+                                      "never promoted to the ranks (E-01h)", (long long)helper_keep_)
+                                : std::string("the helper alone holds and computes them; they are never "
+                                              "promoted to the ranks (E-01h)"));
+    } else if (helper_band_units_ > 0) {
+        decide("expert helpers' host copies", "kept for the whole band",
+               helper_keep_why_.empty() ? std::string("RADIANCE_HELPER_HOST_KEEP covers it")
+                                        : helper_keep_why_);
+    }
     return RAD_OK;
 }
 
@@ -6111,7 +6215,7 @@ int Engine::build_helper_band() {
                helper_cards_.size(), (long long)count[0], (long long)lo, (long long)hi,
                humanb(helper_room_).c_str()),
            "the pooled experts ranked right after the ranks' static residents; the ranks drop them "
-           "on the passes the link serves (decode, lane 0, <= 64 rows) and keep their pooled copies");
+           "on the passes the links serve (lane 0: decode, and prefill through the helper)");
     if (count[0] == 0) return RAD_OK;
     /* Two masks a rank, one buffer: the band (decode's), then its prefill share (E-01f). */
     const int64_t bytes = 2 * (int64_t)n_layer * words * 4;

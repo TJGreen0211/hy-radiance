@@ -56,6 +56,19 @@ const void* Ctx::helper_mask(int layer, int64_t rows) const {
     return hband_ + row * (size_t)hband_words_;
 }
 
+/* E-01h: with no copy of some of the layer's band on this rank, a pass without the mask would
+ * read the zeroed region in their place. Refused instead: loud, and never wrong output. */
+const void* Ctx::helper_mask_or_fail(int layer, int64_t rows) {
+    const void* m = helper_mask(layer, rows);
+    if (!m && layer >= 0 && (size_t)layer < halone_.size() && halone_[(size_t)layer] && rows > 0)
+        (void)abort_step_msg(0, RAD_E_STATE,
+                             fmt("expert helper: layer %d's band has experts this rank keeps no copy "
+                                 "of, and this pass (%lld rows, lane %d) is not one the helper serves; "
+                                 "RADIANCE_HELPER_HOST_KEEP=all keeps the copies", layer,
+                                 (long long)rows, lane_));
+    return m;
+}
+
 /* The outbox, where the paired helper's ops write their partial; the same passes as the mask. */
 const void* Ctx::helper_partial(int layer, int64_t rows) const {
     (void)layer;

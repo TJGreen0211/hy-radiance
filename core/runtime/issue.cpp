@@ -1581,7 +1581,7 @@ const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows) {
     return c ? static_cast<rad::Ctx*>(c)->helper_partial(layer, rows) : nullptr;
 }
 const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
-    return c ? static_cast<rad::Ctx*>(c)->helper_mask(layer, rows) : nullptr;
+    return c ? static_cast<rad::Ctx*>(c)->helper_mask_or_fail(layer, rows) : nullptr;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {
