@@ -59,6 +59,8 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -151,6 +153,12 @@ public:
     int  send(RadStream s, int layer, const HelperSeg* seg, int n_seg, int64_t rows, int64_t out_row,
               const uint32_t* mask = nullptr, uint32_t mask_words = 0);
     int  recv(RadStream s, int layer);
+    /* Handshakes the link has made from the rank's host calls (send, live or recording). A replay
+     * makes the ones its recording counted without them, and says so with played(n) before it is
+     * submitted: the helper's thread queues a handshake only once the rank has asked for it, so an
+     * idle link has no wait parked on the helper's queue (one keeps the card busy at full clock). */
+    uint64_t sent() const { return n_rank_.load(std::memory_order_relaxed); }
+    void played(uint64_t n);
 
     /* Counters and timing percentiles so far, one line. Reads device memory through the helper
      * thread's stream copies, so it is cheap and may run while passes are in flight. */
@@ -190,6 +198,12 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<int>  thread_rc_{0};
     std::atomic<uint64_t> n_helper_{0};   /* handshakes the helper has issued */
+    std::atomic<uint64_t> n_played_{0};   /* handshakes replays made (played) */
+    /* The helper's thread sleeps here while no handshake is asked for; the rank wakes it. */
+    std::mutex              wake_mu_;
+    std::condition_variable wake_cv_;
+    std::atomic<bool>       asleep_{false};
+    void wake();
     RadStream         hs_ = nullptr;      /* the helper's queue */
     /* rank card: the copy-out's own stream, behind a card-local event on the rank's stream, so a
      * copy that waits for the helper's link to wake never holds the rank's queue */

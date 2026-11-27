@@ -190,7 +190,21 @@ void HelperLink::helper_main() {
     const uint64_t ticks_us = khz > 0 ? (uint64_t)khz / 1000u : 100u;
     uint64_t n = 0, next_report = kReportEvery;
     int rc = RAD_OK;
+    const auto asked = [this] {
+        return n_rank_.load(std::memory_order_seq_cst) + n_played_.load(std::memory_order_seq_cst);
+    };
     while (!stop_.load(std::memory_order_acquire) && rc >= 0) {
+        /* Only what the rank has asked for: a handshake queued ahead of that would park its wait on
+         * the helper's queue, which keeps the card busy at full clock while the server idles. The
+         * rank asks before it submits (send, played), so the queue still runs ahead of the card. */
+        if (asked() <= n) {
+            std::unique_lock<std::mutex> lk(wake_mu_);
+            asleep_.store(true, std::memory_order_seq_cst);
+            if (asked() <= n && !stop_.load(std::memory_order_acquire))
+                wake_cv_.wait_for(lk, std::chrono::milliseconds(50));
+            asleep_.store(false, std::memory_order_relaxed);
+            continue;
+        }
         /* The bound: poll the oldest group (never a host wait; see helper.h). */
         int64_t waited = 0;
         while (head - tail >= (size_t)ahead && !stop_.load(std::memory_order_acquire)) {
@@ -202,7 +216,8 @@ void HelperLink::helper_main() {
             waited += nap;
         }
         if (rc < 0 || stop_.load(std::memory_order_acquire)) break;
-        for (int g = 0; g < group && rc >= 0; ++g) {
+        const uint64_t want = asked();
+        for (int g = 0; g < group && rc >= 0 && n < want; ++g) {
             ++n;
             if (o_.stress && rng() % 16u == 0) nap_us((int64_t)(rng() % 500u));
             const uint64_t delay = o_.stress && rng() % 8u == 0 ? ticks_us * (rng() % 200u) : 0;
@@ -245,7 +260,8 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
         rng_rank_ = rng_rank_ * 1664525u + 1013904223u;
         if ((rng_rank_ >> 8) % 64u == 0) nap_us((int64_t)((rng_rank_ >> 16) % 300u));
     }
-    const uint64_t n = n_rank_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t n = n_rank_.fetch_add(1, std::memory_order_seq_cst) + 1;
+    wake();
     /* The copy-out beside the rank's queue, behind everything issued there so far (the quantiser
      * and the router that wrote what it copies). Nothing overwrites those rows before the rank's
      * wait on this handshake, which follows the copy. */
@@ -265,6 +281,18 @@ int HelperLink::send(RadStream s, int layer, const HelperSeg* seg, int n_seg, in
     pend_rows_ = rows;
     pend_out_ = out_row;
     return o_.probe ? recv(s, layer) : RAD_OK;
+}
+
+void HelperLink::wake() {
+    if (!asleep_.load(std::memory_order_seq_cst)) return;
+    std::lock_guard<std::mutex> lk(wake_mu_);
+    wake_cv_.notify_one();
+}
+
+void HelperLink::played(uint64_t n) {
+    if (!open_ || n == 0) return;
+    n_played_.fetch_add(n, std::memory_order_seq_cst);
+    wake();
 }
 
 int HelperLink::recv(RadStream s, int layer) {
@@ -362,6 +390,7 @@ void HelperLink::close() {
      * in this version (E-01 D11). */
     if (computes() && th_.joinable()) {
         stop_.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(wake_mu_); wake_cv_.notify_all(); }
         if (ka_.joinable()) ka_.join();
         th_.join();
         if (started_.load()) RAD_INFO("%s", report().c_str());
@@ -376,6 +405,7 @@ void HelperLink::close() {
     }
     if (th_.joinable()) {
         stop_.store(true, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(wake_mu_); wake_cv_.notify_all(); }
         /* A queue parked on a wait for a handshake that will not come: with the stop word set the
          * helper's re-arms skip, so every queued wait passes (the stand-ins then count wrong
          * headers, after the report above). */

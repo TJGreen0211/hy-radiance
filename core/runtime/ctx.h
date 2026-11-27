@@ -646,6 +646,9 @@ private:
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
+        /* Handshakes the pass made on the decode and the tall helper link: a play makes them
+         * without the host's send, and tells each link before it is submitted (HelperLink::played). */
+        uint64_t hl_sends[2] = {};
     };
     /* The byte ranges each device op of a recorded pass reads and writes, so haz_mark can leave
      * dispatches that depend on nothing still running without the barrier bit. Otherwise the

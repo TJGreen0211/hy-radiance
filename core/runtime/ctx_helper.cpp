@@ -35,8 +35,10 @@ int Ctx::helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t
     /* A tall pass carries the prefill share's mask (the buffer's second half; E-01f). */
     const size_t row = (size_t)layer + (rows > kHelperMaxRows ? (size_t)hband_layers_ : 0u);
     const uint32_t* m = hband_ && layer >= 0 && layer < hband_layers_ ? hband_ + row * hband_words_ : nullptr;
+    const uint64_t sent0 = link->sent();
     const int rc = link->send(cur_stream(), layer, seg, n_parts, rows, out_row, m,
                                  m ? (uint32_t)hband_words_ : 0u);
+    if (rec_) rec_->hl_sends[link == helper_ ? 0 : 1] += link->sent() - sent0;
     if (rc < 0) return abort_step_msg(0, rc, fmt("the expert helper's copy-out at layer %d failed", layer));
     return RAD_OK;
 }
