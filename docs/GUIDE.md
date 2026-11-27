@@ -1909,7 +1909,10 @@ built-in table a knot, the estimate kept monotone in the confidence, the counts 
 so); the rate is a moving average of the pure decode steps' tokens and milliseconds; and the prices are
 those steps' milliseconds regressed on verify rows, rounds and tiles, with the built-in prices as the
 prior, so a price the steps do not tell apart (a round from the rows that come with it) stays near the
-table and one they do (a row, a tile) follows them. A lower temperature, which accepts more at the same
+table and one they do (a row, a tile) follows them. Each step is read against the steps just before it (a
+local level, half-life 8 steps), so what moves every step's time slowly -- the expert pool warming, a
+disk-placed Engram table, another job on the host -- is not taken for the price of a row, which the rule's
+own depth would otherwise follow. A lower temperature, which accepts more at the same
 confidence, another card or another model therefore needs no table of its own; `static` serves the tables
 as given. The output law is the target's either way: within a step the rule reads draft-side laws only (its
 own chain's up to the draft it admits, and the other sequences'), and the tables move between steps, from
@@ -2927,6 +2930,7 @@ switch is set with `true`. The fleet's own keys (a model's `aliases`, `priority`
 | `host-pool-mib: N` | 0 | pinned host tier for weights, in all: the ranks of a model pin equal shares of it (N / `tp` each) |
 | `kv-resident: N` | 0 (off) | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing. Ignored with a warning on an architecture that cannot stream (§4.4.1, [KV-STREAMING.md](KV-STREAMING.md)) |
 | `memory.host-headroom-mib: N` | 4096 | host RAM left free for the system when startup pins host memory, kept for the unpooled allocations, staging and page cache (§4.3). A snapshot store's floor takes back the shortfall from it, down to 1 GiB, rather than come up with none (`checkpoint-slots`, §4.8) |
+| `host-memory-wait-s: S` | 90 | when startup is a little short of host memory (at most 2 GiB, or an eighth of what it wants in all), re-check every 5 s for up to S seconds before stopping: after the stuck-device exit the old process's memory takes about a minute to come back. A larger shortfall stops at once; 0 never waits |
 | `embedding-placement: WHERE` | ram | `ram` or `vram`: the token embedding pinned in host memory beside `host-pool-mib` and read in place, or on the card (§4.3) |
 | `ngram-placement: WHERE` | auto | `auto`, `vram`, `ram` or `disk`: an n-gram table on the card, as a copy in RAM made at load and read by the card, or read from the container (§4.3); `ram=DIR` shares the RAM copy between engines, `disk=DIR` reads the table from its own file in `DIR` |
 | `keep-container-cache: true` | off | keep the container in the page cache after the load (the load reads it buffered for that) so later starts read it at memory speed rather than from disk; only when `MemAvailable` after the load's pins leaves the container plus `memory.host-headroom-mib` free. The first start is slower; the pages are the same spare host RAM a bigger `host-mib` pool, `prefix-cache-mib` or `--kv-resident` takes, so spend it on one (§4.3) |
@@ -4840,7 +4844,18 @@ the startup log says what is in force. `RADIANCE_ROUTE_TRACE=<file>` records ran
 `rad-heat-replay`, whose `--layer-min N` replays the trace with every layer held at N resident units
 (the thin layers raised at the start from the layers above N, so the slab does not grow, clamped to
 what the slab can hold; a swap whose demotion would take a layer under N is abandoned) and prints
-what the floor costs the hit rate. The exit report's `mover:` line counts promotions, demotions and
+what the floor costs the hit rate. "Weg 2" (on by default, `RADIANCE_W2=0` turns it off; issue #309,
+`abi/rad_w2.h`) runs a routed layer of a wide decode pass (`RADIANCE_W2_MIN_ROWS` rows and up,
+default 16: the verify passes of several sequences) resident experts first: the router's launch marks
+the routed experts that are off the card and posts at most `RADIANCE_W2_KMAX` of their whole units
+(default 8, under a budget by the layer's distinct routed experts, `RADIANCE_W2_WIN_US0` /
+`_WIN_US_EXPERT`) to the card's prefetch DMA queue, the gate_up, quantiser and down launches serve
+the resident experts while the copies cross the link, and a tail of the same three launches serves
+the misses from the copies that landed and in place otherwise (the copies' ring is ordinary device
+memory read behind a system-scope acquire; `RADIANCE_W2_RING=uncached` makes it uncached device
+memory instead). The text is unchanged by
+construction; the startup log says `W2 on` per rank and the exit log how many units landed. The
+exit report's `mover:` line counts promotions, demotions and
 prefetches, and a `stager:` line follows it whenever the prefill stager ran: the routed layers, the
 units it staged and their bytes, the copies, and the units no buffer had room for (read in place).
 

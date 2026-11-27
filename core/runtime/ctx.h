@@ -22,6 +22,7 @@
 #include "residency.h"
 #include "stager.h"
 #include "wtab.h"
+#include "rad_w2.h"
 #include "device/device.h"
 
 #include <atomic>
@@ -44,6 +45,8 @@ class Registry;
 struct HookReload;
 struct XpState;
 struct XpLayer;
+struct W2State;
+struct W2Config;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
 
@@ -393,6 +396,16 @@ public:
      * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
     struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0, tall_masked = 0; };
     HelperMaskStats helper_mask_stats() const { return hmask_stats_; }
+    /* ---------------------------------------------------- "Weg 2": resident experts first, the
+     * misses' whole units copied under them and run in a tail (w2.h, abi/rad_w2.h). w2_open at
+     * bringup where the switch is on; off, w2_layer returns null and no block issues the form. */
+    void  w2_open(const W2Config& cfg, const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
+    void  w2_close();
+    void* w2_layer(int layer, const rad_weight* first, int64_t n_place, int64_t rows);
+    void  w2_tail();
+    bool  w2_on() const { return w2_ != nullptr; }
+    bool  w2_stats(RadW2Stats* out);
+    uint64_t w2_epoch() const;
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
      * last credited, so it sees every histogram in order. The readers below take that bank; they
@@ -639,6 +652,7 @@ private:
         std::vector<TapeHost>  host;
         std::vector<std::pair<int, RadRouting>> route;
         std::vector<TapeXp> xp;
+        bool     w2 = false;    /* carries W2 launches: a play wakes the serving thread (w2_kick) */
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
         bool     touch_pending[2] = {};
@@ -789,6 +803,11 @@ private:
 
     /* The expert prefetch's state (xp_state.h), null while it is off. */
     std::unique_ptr<XpState> xp_;
+    /* W2's state (w2_state.h), null while it is off. */
+    std::unique_ptr<W2State> w2_;
+    void w2_free(W2State& x);
+    void w2_serve(W2State& x);
+    void w2_kick();
     std::function<int(RadStream)> pace_hook_;
     HelperLink* helper_ = nullptr;
     const uint32_t* hband_ = nullptr;

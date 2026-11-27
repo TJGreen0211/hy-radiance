@@ -204,8 +204,10 @@ static const RadParamSpec pAttnDense[] = {
     P_STR("dtype"),
     P_F64O("scale"),
     /* Selects the query-block height; a host-side bound on the cu_seqlens segments. Absent, the
-     * shim passes the total token count, a valid bound that picks the tall arm (speed only). */
-    P_INTO("max_seqlen"),
+     * shim passes the total token count, a valid bound that picks the tall arm (speed only). A
+     * capacity, as libr4d's copy declares it: the sizing declare runs at a smaller max_tok and may
+     * declare a smaller bound than the real one the kernel was chosen with. */
+    { "max_seqlen", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
     /* attn_paged's window over a segment's own positions (docs/OPS.md); 0 is none. */
     P_INTO("window"),
     /* cu_seqlens read in units that many rows apart, and blocks of `block` rows from a segment's
@@ -1151,6 +1153,8 @@ static const RadOperandSpec oMoeGemmQ[] = {
     { "w_odd_scale",   RAD_OPD_WTAB, 0 },
     { "y",             RAD_OPD_OUT,  0 },
     { "split",         RAD_OPD_IN,   1 },
+    { "w2",            RAD_OPD_INOUT, 1 },
+    { "w2_tail",       RAD_OPD_INOUT, 1 },
 };
 /* The same GEMM over four classes by expert number mod 4: `w`/`w_scale` hold class 0 at [N, K],
  * `w_q`/`w_q_scale` class q at [N_q, K_q], expert e at entry e / 4 of class e % 4. Four ranks
@@ -1178,6 +1182,8 @@ static const RadOperandSpec oMoeGemmQMod4[] = {
     { "w_3_scale",     RAD_OPD_WTAB, 0 },
     { "y",             RAD_OPD_OUT,  0 },
     { "split",         RAD_OPD_IN,   1 },
+    { "w2",            RAD_OPD_INOUT, 1 },
+    { "w2_tail",       RAD_OPD_INOUT, 1 },
 };
 static const RadParamSpec pMoeGather[] = {
     P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
@@ -2040,7 +2046,9 @@ static const RadOperandSpec oRouterSigmoidScatter[] = {
     { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
     { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_OUT, 1 },
-    { "inverse", RAD_OPD_OUT, 1 },      { "mask", RAD_OPD_IN, 1 }   /* libr4d's (E-01 D3); refused here */
+    { "inverse", RAD_OPD_OUT, 1 },      { "mask", RAD_OPD_IN, 1 },  /* libr4d's (E-01 D3); refused here */
+    /* The layer's W2 control block (abi/rad_w2.h): present, the launch ends with the plan. */
+    { "w2", RAD_OPD_INOUT, 1 }
 };
 /* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */

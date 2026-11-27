@@ -154,6 +154,9 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_DONE_EACH: `done` is written behind every range instead of once behind the list,
+ * with `done_val + i + 1` behind range i, so a reader sees how far a list still copying has come. */
+#define RAD_XP_DONE_EACH 2u
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
@@ -190,6 +193,11 @@ enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1,
        RAD_WAIT_CONSUME = 0x200 };
 extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
                                          int cond);
+/* The next dispatch this thread issues acquires at system scope: what the card's caches hold of
+ * any memory is dropped before the kernel runs (and before the kernels behind it), so memory a DMA
+ * list has rewritten since it was last read is read afresh. A recorded pass keeps it with the
+ * dispatch. A backend without caches of its own ignores it. */
+extern "C" void    rad_dev_acquire_next(void);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -456,6 +464,9 @@ struct DeviceBackend {
 
     /* ---- see rad_stream_wait_value. Null on a backend without queue-level value waits. */
     int (*wait_value)(RadStream s, const void* addr, uint64_t value, uint64_t mask, int cond);
+    /* rad_dev_acquire_next; null where the backend has no caches of its own. Last: the host
+     * backend's table is positional. */
+    void    (*acquire_next)(void);
 };
 
 

@@ -688,6 +688,18 @@ static RadParam PS(const char* k, const char* v) {
     RadParam p; std::memset(&p, 0, sizeof(p));
     p.key = k; p.kind = RAD_P_STR; p.sval = v; return p;
 }
+/* The test's own arguments with one parameter more on top -- the pin rad-tune would write (K-59's
+ * axis cases). RadArgs names its parameter array by pointer, so `keep` is the caller's and must
+ * outlive the launch. */
+static RadArgs args_with(const std::vector<RadParam>& ps, const RadArgs& a, const char* name,
+                         long long v, std::vector<RadParam>& keep) {
+    keep = ps;
+    keep.push_back(PI(name, v));
+    RadArgs a2 = a;
+    a2.p = keep.data();
+    a2.n_p = (int)keep.size();
+    return a2;
+}
 /* A real-valued parameter, RAD_P_F64 as in the schemas (docs/OPS.md). This file calls launches
  * directly with no declare to catch a kind mismatch, so a string would silently fall back to the
  * shim's default. */
@@ -3621,6 +3633,46 @@ static void moe_gather_at(const Plugin& pl, const RadKernelInfo* r, const MoeGat
         ok(label.c_str(), diff == 0,
            std::to_string(diff) + " of " + std::to_string(M * n) +
                " differ from a column a thread" + first);
+    }
+
+    /* K-59's `form` axis: the same choice the hook pins, read from the launch's parameters, and a
+     * value the forms do not name refused rather than read as the rule. */
+    {
+        auto run_axis = [&](long long form, std::vector<uint16_t>& out) -> int {
+            std::vector<uint16_t> junk((size_t)(M * n), 0x7f7fu);
+            st_memcpy(d_y, junk.data(), junk.size() * 2, hipMemcpyHostToDevice);
+            std::vector<RadParam> p2;
+            RadArgs a2 = args_with(ps, a, "form", form, p2);
+            const int rc = r->launch(&a2, nullptr);
+            const hipError_t he = (hipError_t)st_stream_sync(nullptr);
+            if (rc == RAD_OK && he != hipSuccess) return RAD_E_DEVICE;
+            out.assign((size_t)(M * n), 0u);
+            st_memcpy(out.data(), d_y, out.size() * 2, hipMemcpyDeviceToHost);
+            return rc;
+        };
+        std::vector<uint16_t> ax;
+        if (const int rc = run_axis(1, ax); rc != RAD_OK) {
+            ok(("moe_gather, the form axis, a column a thread" + at).c_str(), false,
+               "rc=" + std::to_string(rc));
+        } else {
+            int64_t diff = 0;
+            for (size_t i = 0; i < ax.size(); ++i) diff += ax[i] != base[i];
+            ok(("moe_gather, the form axis, a column a thread, byte for byte" + at).c_str(),
+               diff == 0, std::to_string(diff) + " of " + std::to_string(M * n) +
+                              " differ from the pinned form");
+        }
+        if (const int rc = run_axis(2, ax); sh.wide && !f32 && rc == RAD_OK) {
+            int64_t diff = 0;
+            for (size_t i = 0; i < ax.size(); ++i) diff += ax[i] != base[i];
+            ok(("moe_gather, the form axis, a wave a token, byte for byte" + at).c_str(),
+               diff == 0, std::to_string(diff) + " of " + std::to_string(M * n) +
+                              " differ from the pinned form");
+        }
+        {
+            const int rc = run_axis(7, ax);
+            ok(("moe_gather, a form the forms do not name" + at + " is refused").c_str(),
+               rc == RAD_E_INVAL, "rc=" + std::to_string(rc));
+        }
     }
 
     if (M >= 2048 && sh.wide && !f32) {
@@ -8145,6 +8197,28 @@ static void iqr_dual_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     dfree_all();
 }
 
+/* The run-tile grid's tiles at these offsets over T output rows: each run, clamped to T, in
+ * 16-row tiles from its own first row (r4d_moe.hip's moe_down_dec numbering). */
+static int64_t moe_run_tiles(const std::vector<int32_t>& off, int64_t ne, int64_t T) {
+    int64_t n = 0;
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t a = std::min<int64_t>(off[(size_t)e], T);
+        const int64_t b = std::min<int64_t>(off[(size_t)e + 1], T);
+        if (b > a) n += (b - a + 15) / 16;
+    }
+    return n;
+}
+/* Tile-block counts for the run-tile grid's pin (r4d_moe_gemm_pin_run_grid): one, two and three
+ * blocks serving every tile in turn, one fewer than the tiles, as many, and one more. */
+static std::vector<int> moe_grid_pins(int64_t ntile) {
+    std::vector<int> v;
+    for (const int64_t g : { (int64_t)1, (int64_t)2, (int64_t)3, ntile - 1, ntile, ntile + 1 })
+        if (g >= 1 && std::find(v.begin(), v.end(), (int)g) == v.end()) v.push_back((int)g);
+    return v;
+}
+
+#include "r4d_selftest_w2.h"   /* moe_w2_split_case: a routed GEMM split under W2 */
+
 /* moe_gemm_iqr against the dense IQR GEMM over the same expert buffers. Every expert is an IQR
  * weight (the computed trellis under one f32 scale a row, `run` rows a trellis run), in two classes
  * of their own rows and K; the routing is random with `drop` trailing dropped slots. The grouped
@@ -8211,6 +8285,7 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
                                  PI("K_odd", Kc[1]), PI("group", 128), PS("dtype", "i8a8h"),
                                  PI("parts", sh.parts) };
     std::vector<void*> d_w((size_t)E), d_s((size_t)E);
+    std::vector<size_t> w_bytes((size_t)E, 0);
     RadLayout lw[2], ls[2];
     for (int64_t e = 0; e < E; ++e) {
         const int q = (int)(e & 1);
@@ -8262,6 +8337,7 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
         }
         d_w[(size_t)e] = dalloc(wq.size());
         d_s[(size_t)e] = dalloc(wsc.size());
+        w_bytes[(size_t)e] = wq.size();
         if (!d_w[(size_t)e] || !d_s[(size_t)e]) { ok(nm, false, "hipMalloc failed"); dfree_all(); return; }
         st_memcpy(d_w[(size_t)e], wq.data(), wq.size(), hipMemcpyHostToDevice);
         st_memcpy(d_s[(size_t)e], wsc.data(), wsc.size(), hipMemcpyHostToDevice);
@@ -8327,6 +8403,36 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     if (rq != RAD_OK) { ok(nm, false, "rc " + std::to_string(rq)); dfree_all(); return; }
     std::vector<uint16_t> y((size_t)(Tr * N));
     st_memcpy(y.data(), d_y, y.size() * 2, hipMemcpyDeviceToHost);
+    /* The same launch split under W2 (the decode grid's shapes): the plain bytes in two launches. */
+    moe_w2_split_case(nm, r, ts, ps, d_y, off, E, Tr, N, !sh.sorted, [&](int64_t e) {
+        return std::make_pair(d_w[(size_t)e], w_bytes[(size_t)e]);
+    });
+
+    /* The decode band's run-tile grid at fewer tile blocks than the launch has tiles (a block
+     * serving several in turn), at as many and at one more: byte for byte the rule's launch. */
+    using GridPinFn = void (*)(int);
+    const GridPinFn pin_grid = (GridPinFn)dlsym(pl.h, "r4d_moe_gemm_pin_run_grid");
+    if (2 * Tr <= 3 * E) {
+        const int64_t ntile = moe_run_tiles(off, E, Tr);
+        if (!pin_grid) ok((std::string(nm) + ": run-tile grid pins").c_str(), false, "no pin");
+        for (const int g : pin_grid ? moe_grid_pins(ntile) : std::vector<int>()) {
+            std::vector<uint16_t> poison((size_t)(Tr * N), h_to_bf16(77.0f));
+            st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
+            pin_grid(g);
+            const int rg = launch(r, ts, ps);
+            pin_grid(0);
+            std::vector<uint16_t> yg((size_t)(Tr * N));
+            st_memcpy(yg.data(), d_y, yg.size() * 2, hipMemcpyDeviceToHost);
+            int64_t diff = 0;
+            for (size_t i = 0; i < y.size(); ++i) diff += yg[i] != y[i];
+            ok((std::string(nm) + ": " + std::to_string(g) + " tile blocks for " +
+                std::to_string(ntile) + " tiles, byte for byte").c_str(),
+               rg == RAD_OK && diff == 0,
+               rg != RAD_OK ? "rc " + std::to_string(rg)
+                            : std::to_string(diff) + " of " + std::to_string(y.size()) +
+                                  " outputs differ from the rule's grid");
+        }
+    }
 
     /* The reference, a run's rows at a time through the dense row over the same buffers. */
     std::vector<float> want((size_t)(Tr * N), 0.0f);
@@ -8631,6 +8737,57 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int B =
                               " entries carry a row count (the run map was built)");
         }
     }
+    /* K-59's `map` axis (rad-tune's): the same two maps reached by the parameter, with the test hook
+     * off, and the map built is the one the axis named -- the run map (four tiles, no row counts in
+     * its entries) at 4, the packed one (eight tiles, row counts) at 8 -- over the run map's bytes. */
+    {
+        auto run_axis = [&](long long m, std::vector<uint16_t>& out, int64_t& entries,
+                            int64_t& with_rows, int& rca) {
+            std::vector<RadParam> p2;
+            RadArgs a2 = args_with(ps, a, "map", m, p2);
+            st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
+            rca = r->launch(&a2, (RadStream) nullptr);
+            const bool fine = rca == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            if (fine) {
+                st_memcpy(out.data(), d_y, out.size() * 2, hipMemcpyDeviceToHost);
+                map_rows(entries, with_rows);
+            } else {
+                entries = with_rows = 0;
+            }
+            return fine;
+        };
+        for (const long long m : { 4LL, 8LL }) {
+            const std::string what = std::string(nm) + ": the map axis takes " +
+                                     (m == 8 ? "the packed map at eight tiles" : "the run map at four tiles");
+            std::vector<uint16_t> y2((size_t)(Tr * N));
+            int64_t entries = 0, with_rows = 0;
+            int rca = 0;
+            if (!run_axis(m, y2, entries, with_rows, rca)) {
+                ok(what.c_str(), false, "launch failed rc " + std::to_string(rca));
+                continue;
+            }
+            int64_t diff = 0, first = -1;
+            for (size_t i = 0; i < y2.size(); ++i)
+                if (y2[i] != y0[i]) { if (first < 0) first = (int64_t)i; ++diff; }
+            const bool want_rows = m == 8;
+            ok(what.c_str(), diff == 0 && entries > 0 && (with_rows > 0) == want_rows,
+               diff ? std::to_string(diff) + " of " + std::to_string(y2.size()) +
+                          " elements differ from the run map's, first row " +
+                          std::to_string(first / N) + " column " + std::to_string(first % N)
+                    : std::to_string(with_rows) + " of " + std::to_string(entries) +
+                          " entries carry a row count (" + (want_rows ? "the run" : "the packed") +
+                          " map was built)");
+        }
+        /* A value the axis does not name is refused, not read as the rule: a misspelt
+         * RADIANCE_TUNE= must not look like a pin that took. */
+        {
+            std::vector<RadParam> p3;
+            RadArgs a3 = args_with(ps, a, "map", 3, p3);
+            const int rc3 = r->launch(&a3, (RadStream) nullptr);
+            ok((std::string(nm) + ": a map value the axis does not name is refused").c_str(),
+               rc3 == RAD_E_INVAL, "rc=" + std::to_string(rc3));
+        }
+    }
     /* `split` (a checkpoint inside the step): with each expert's slots ascending, as the router's
      * stable sort leaves them, the rows of tokens before the split are a run of their own, so they
      * hold the bytes a pass of those tokens alone gives them -- whatever the rows after them. The
@@ -8699,6 +8856,287 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int B =
     dfree_all();
 }
 
+/* --perfmoeiqr's expert placement (#296), the same for its gate_up and down rows.
+ * R4D_PERF_IQR_POOL=n: about one expert in n (a fixed hash of its index, the same for every routing
+ * and both projections) is read out of pinned host memory through the pointer table, as the
+ * engine's pooled experts were before W2 (fine-grained, so every launch reads them across the link
+ * as the engine's host pool is read); 0 or unset: all resident. R4D_PERF_IQR_ALIAS: every expert
+ * of a class reads the first one's bytes (from cache), what the launch costs without its weight
+ * traffic. R4D_PERF_IQR_ALIAS_N=n: expert j of a class reads expert j % n's bytes, n distinct a
+ * class (cache-resident for small n without one hot address range). */
+struct PerfIqrMode {
+    int64_t pool_n = 0, alias_n = 0;
+    bool alias_one = false;
+    static PerfIqrMode from_env() {
+        PerfIqrMode m;
+        if (const char* v = std::getenv("R4D_PERF_IQR_POOL")) m.pool_n = std::atoll(v);
+        if (const char* v = std::getenv("R4D_PERF_IQR_ALIAS_N")) m.alias_n = std::atoll(v);
+        m.alias_one = std::getenv("R4D_PERF_IQR_ALIAS") != nullptr;
+        return m;
+    }
+    /* expert e (its index over both classes) is read from the host */
+    bool pooled(int64_t e) const {
+        return pool_n >= 2 && ((uint32_t)((uint64_t)(e + 1) * 2654435761ull >> 7) % (uint32_t)pool_n) == 0u;
+    }
+    /* the block a class's j-th expert reads */
+    int64_t alias(int64_t j) const { return alias_one ? 0 : alias_n > 0 ? j % alias_n : j; }
+};
+
+/* A class's j-th expert's pointer-table entry (`e` its index over both classes): block
+ * md.alias(j) of `plane` (blocks `stride` apart), or for a pooled expert a pinned host copy of
+ * that block's `n` bytes, mapped for the card and kept in `hostp` to free. Null if pinning fails. */
+static const void* perf_iqr_place(const PerfIqrMode& md, const uint8_t* plane, size_t stride, size_t n,
+                                  int64_t j, int64_t e, std::vector<void*>& hostp) {
+    const uint8_t* blk = plane + (size_t)md.alias(j) * stride;
+    if (!md.pooled(e)) return blk;
+    void* h = nullptr;
+    void* hd = nullptr;
+    if (hipHostMalloc(&h, n, hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) return nullptr;
+    hostp.push_back(h);
+    if (hipHostGetDevicePointer(&hd, h, 0) != hipSuccess || !hd) return nullptr;
+    if (st_memcpy(h, blk, n, hipMemcpyDeviceToHost) != hipSuccess) return nullptr;
+    return hd;
+}
+
+/* What --perfmoeiqr's Hy4 down row ran: its output's fnv and, with `check`, what the check saw. */
+struct DnHy4Run {
+    bool ran = false;
+    uint64_t fnv = 0;          /* the first routing's output, launched alone */
+    int64_t host_ptrs = 0;     /* pointer-table entries in host memory (hipPointerGetAttributes) */
+    int64_t distinct = 0;      /* distinct pointer-table entries, both classes */
+    int64_t unwritten = -1;    /* the first routing's outputs left at the poison */
+    int64_t vs_stacked = -1;   /* ...that differ from the same experts' bytes stacked in one plane */
+};
+
+/* --perfmoeiqr's Hy4 down (#296): Hy4-flash's routed down at TP2 -- 1536 rows by K 768, w4nl64
+ * (two E4M3 scales a 128 of K, the u3 container's down), int8 activation in sorted order -- on the
+ * gate_up rows' own routings, taken in turn the same way, through moe_gemm_w4a8i8 (the rule's
+ * decode form in the band is moe_down_dec_kernel). Every expert its own random codes behind a
+ * pointer table, as the engine's experts are, placed by `md`. Timed as the gate_up rows are: 300 ms
+ * of launches, then the median of five stretches of `iters`. `check` times nothing: it launches
+ * the first routing alone over a poisoned output, then the same experts' bytes stacked in one
+ * plane, for perf_moe_iqr_rows_case. */
+static DnHy4Run moe_dn_hy4_perf(const Plugin& pl, const std::vector<std::vector<int32_t>>& sortedR,
+                                const std::vector<std::vector<int32_t>>& offR, int64_t Mtok, int iters,
+                                int64_t E, int64_t top_k, const PerfIqrMode& md, double used_mean,
+                                bool check = false) {
+    DnHy4Run out;
+    const RadKernelInfo* r = find(pl, "moe_gemm_w4a8i8");
+    if (!r) { std::printf("  down (hy4 tp2): row moe_gemm_w4a8i8 absent\n"); return out; }
+    const int64_t rot = (int64_t)sortedR.size(), Tr = Mtok * top_k, N = 1536, K = 768, kb = K / 128;
+    const int64_t nec[2] = { (E + 1) / 2, E / 2 };
+    const size_t cb = (size_t)(N * K / 2), sbs = (size_t)(N * 2 * kb);
+    uint64_t z = 0xD1B54A32D192ED03ull ^ (uint64_t)Mtok;
+    auto rnd = [&]() {
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    std::vector<void*> hostp;
+    auto fail = [&](const char* why) {
+        std::printf("  down (hy4 tp2): %s\n", why);
+        for (void* x : hostp) (void)hipHostFree(x);
+        dfree_all();
+        return out;
+    };
+    void* tab[2];
+    void* dws[2];
+    std::vector<const void*> tp[2];
+    std::vector<uint8_t> hb(cb);
+    for (int q = 0; q < 2; ++q) {
+        uint8_t* dw = (uint8_t*)dalloc(cb * (size_t)nec[q]);
+        if (!dw) return fail("allocation failed");
+        for (int64_t j = 0; j < nec[q]; ++j) {
+            for (auto& b : hb) b = (uint8_t)rnd();
+            st_memcpy(dw + (size_t)j * cb, hb.data(), cb, hipMemcpyHostToDevice);
+        }
+        tp[q].resize((size_t)nec[q]);
+        for (int64_t j = 0; j < nec[q]; ++j)
+            if (!(tp[q][(size_t)j] = perf_iqr_place(md, dw, cb, cb, j, 2 * j + q, hostp)))
+                return fail("pinned allocation failed");
+        tab[q] = dalloc(tp[q].size() * sizeof(void*));
+        st_memcpy(tab[q], tp[q].data(), tp[q].size() * sizeof(void*), hipMemcpyHostToDevice);
+        /* two E4M3 scales a (row, 128 of K): positive normal values */
+        std::vector<uint8_t> sc(sbs * (size_t)nec[q]);
+        for (auto& b : sc) b = (uint8_t)(0x28u + (uint8_t)(rnd() % 32));
+        dws[q] = dalloc(sc.size());
+        st_memcpy(dws[q], sc.data(), sc.size(), hipMemcpyHostToDevice);
+    }
+    std::vector<int8_t> ha((size_t)(Tr * K));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    std::vector<float> has((size_t)(Tr * kb), 0.01f);
+    void* d_a = dalloc(ha.size());
+    void* d_as = dalloc(has.size() * 4);
+    void* d_y = dalloc((size_t)(Tr * N) * 2);
+    if (!d_a || !d_as || !d_y) return fail("allocation failed");
+    st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
+    std::vector<void*> d_soR((size_t)rot), d_ofR((size_t)rot);
+    for (int64_t ri = 0; ri < rot; ++ri) {
+        d_soR[(size_t)ri] = dalloc((size_t)Tr * 4);
+        d_ofR[(size_t)ri] = dalloc((size_t)(E + 1) * 4);
+        st_memcpy(d_soR[(size_t)ri], sortedR[(size_t)ri].data(), (size_t)Tr * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_ofR[(size_t)ri], offR[(size_t)ri].data(), (size_t)(E + 1) * 4, hipMemcpyHostToDevice);
+    }
+    std::vector<RadTensor> ts = {
+        T(d_a, RAD_I8, { Tr, K }), T(d_as, RAD_F32, { Tr, kb }),
+        T(tab[0], R4D_DT_MOEW4, { nec[0], N, K }), T(dws[0], RAD_F8E4M3, { nec[0], N, 2 * kb }),
+        T(d_soR[0], RAD_I32, { Tr }), T(d_ofR[0], RAD_I32, { E + 1 }),
+        T(tab[1], R4D_DT_MOEW4, { nec[1], N, K }), T(dws[1], RAD_F8E4M3, { nec[1], N, 2 * kb }),
+        T(d_y, RAD_BF16, { Tr, N }) };
+    ts[2].stride[0] = 0;
+    ts[6].stride[0] = 0;
+    std::vector<RadParam> ps = {
+        PI("M", Mtok), PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K), PI("parts", 1),
+        PI("n_expert", E), PI("top_k", top_k), PI("group", 128), PS("a_order", "sorted"),
+        PS("dtype", "w4nl64a8i8h") };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    if (r->scratch) {
+        const int64_t need = r->scratch(&a);
+        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    }
+    std::vector<std::vector<RadTensor>> tsR((size_t)rot, ts);
+    std::vector<RadArgs> aR((size_t)rot, a);
+    for (int64_t ri = 0; ri < rot; ++ri) {
+        tsR[(size_t)ri][4] = T(d_soR[(size_t)ri], RAD_I32, { Tr });
+        tsR[(size_t)ri][5] = T(d_ofR[(size_t)ri], RAD_I32, { E + 1 });
+        aR[(size_t)ri].t = tsR[(size_t)ri].data();
+    }
+    int rc = RAD_OK;
+    for (int i = 0; i < 3 * (int)rot && rc == RAD_OK; ++i) rc = r->launch(&aR[(size_t)(i % rot)], nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        return fail(("launch rc " + std::to_string(rc)).c_str());
+    }
+    std::vector<uint8_t> hy((size_t)(Tr * N) * 2);
+    auto fnv = [&]() {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t b8 : hy) { h ^= b8; h *= 1099511628211ull; }
+        return h;
+    };
+    if (check) {
+        /* the table's entries: where they live, and how many distinct */
+        std::vector<const void*> all(tp[0]);
+        all.insert(all.end(), tp[1].begin(), tp[1].end());
+        for (const void* p : all) {
+            hipPointerAttribute_t at;
+            if (hipPointerGetAttributes(&at, p) == hipSuccess && at.type == hipMemoryTypeHost) ++out.host_ptrs;
+        }
+        std::sort(all.begin(), all.end());
+        out.distinct = (int64_t)(std::unique(all.begin(), all.end()) - all.begin());
+        /* the first routing alone, over a poisoned output */
+        const std::vector<uint16_t> poison((size_t)(Tr * N), h_to_bf16(-77.0f));
+        auto run0 = [&](RadArgs& ra) {
+            st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
+            const int rr = r->launch(&ra, nullptr);
+            if (rr != RAD_OK || st_stream_sync(nullptr) != hipSuccess) return false;
+            return st_memcpy(hy.data(), d_y, hy.size(), hipMemcpyDeviceToHost) == hipSuccess;
+        };
+        if (!run0(aR[0])) return fail("the check's launch failed");
+        out.fnv = fnv();
+        const uint16_t* y16 = (const uint16_t*)hy.data();
+        out.unwritten = 0;
+        for (size_t i = 0; i < poison.size(); ++i) out.unwritten += y16[i] == poison[i];
+        const std::vector<uint8_t> y0 = hy;
+        /* the same experts' bytes, wherever their entries point, stacked in one plane a class */
+        std::vector<RadTensor> tss = tsR[0];
+        for (int q = 0; q < 2; ++q) {
+            uint8_t* stk = (uint8_t*)dalloc(cb * (size_t)nec[q]);
+            if (!stk) return fail("allocation failed");
+            for (int64_t j = 0; j < nec[q]; ++j)
+                st_memcpy(stk + (size_t)j * cb, tp[q][(size_t)j], cb, hipMemcpyDefault);
+            tss[q ? 6 : 2] = T(stk, R4D_DT_MOEW4, { nec[q], N, K });
+        }
+        RadArgs as = aR[0];
+        as.t = tss.data();
+        if (!run0(as)) return fail("the stacked launch failed");
+        out.vs_stacked = 0;
+        for (size_t i = 0; i < hy.size(); i += 2)
+            out.vs_stacked += hy[i] != y0[i] || hy[i + 1] != y0[i + 1];
+        out.ran = true;
+        for (void* x : hostp) (void)hipHostFree(x);
+        dfree_all();
+        return out;
+    }
+    {
+        const auto w0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count() < 300.0) {
+            for (int i = 0; i < 8; ++i) (void)r->launch(&aR[(size_t)(i % rot)], nullptr);
+            (void)st_stream_sync(nullptr);
+        }
+    }
+    double tv[5];
+    for (double& us : tv) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) (void)r->launch(&aR[(size_t)(i % rot)], nullptr);
+        (void)st_stream_sync(nullptr);
+        us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+    }
+    std::sort(tv, tv + 5);
+    const double us = tv[2];
+    st_memcpy(hy.data(), d_y, hy.size(), hipMemcpyDeviceToHost);
+    out.fnv = fnv();
+    const double exp_bytes = (double)(cb + sbs);
+    const double cbytes = used_mean * (double)cb;
+    const double rbytes = used_mean * exp_bytes + (double)(Tr * K) + (double)(Tr * kb * 4) + (double)(Tr * N * 2);
+    std::printf("  moe_down_dec down 1536 x 768 (hy4 tp2) w4nl64 pool %lld %8.1f us a launch (%.1f..%.1f)  "
+                "%6.1f GB/s of codes  %6.1f GB/s real (%.1f MB; an expert %.0f bytes)  fnv %016llx\n",
+                (long long)md.pool_n, us, tv[0], tv[4], cbytes / (us * 1e3), rbytes / (us * 1e3), rbytes / 1e6,
+                exp_bytes, (unsigned long long)out.fnv);
+    out.ran = true;
+    for (void* x : hostp) (void)hipHostFree(x);
+    dfree_all();
+    return out;
+}
+
+/* --perfmoeiqr's Hy4 down row and its placement modes (#296), at a tiny height: two tokens over
+ * 16 experts at top 4, two routings. Resident, the row writes every output, its table has an entry
+ * an expert, all on the card, and it gives the bytes of the same experts stacked in one plane.
+ * R4D_PERF_IQR_POOL=2 moves some entries to host memory and gives the resident output to the bit;
+ * R4D_PERF_IQR_ALIAS_N=1 leaves one entry a class, reading other bytes than resident. */
+static void perf_moe_iqr_rows_case(const Plugin& pl) {
+    const int64_t Mtok = 2, E = 16, top_k = 4, rot = 2, Tr = Mtok * top_k;
+    std::vector<std::vector<int32_t>> sortedR((size_t)rot), offR((size_t)rot);
+    for (int64_t ri = 0; ri < rot; ++ri) {
+        std::vector<std::vector<int32_t>> rows_of((size_t)E);
+        for (int64_t t = 0; t < Mtok; ++t)
+            for (int64_t k = 0; k < top_k; ++k)   /* distinct a token: 3k + 5t + ri over 16 */
+                rows_of[(size_t)((3 * k + 5 * t + ri) % E)].push_back((int32_t)(t * top_k + k));
+        offR[(size_t)ri].assign((size_t)E + 1, 0);
+        for (int64_t e = 0; e < E; ++e) {
+            offR[(size_t)ri][(size_t)e] = (int32_t)sortedR[(size_t)ri].size();
+            sortedR[(size_t)ri].insert(sortedR[(size_t)ri].end(), rows_of[(size_t)e].begin(), rows_of[(size_t)e].end());
+        }
+        offR[(size_t)ri][(size_t)E] = (int32_t)Tr;
+    }
+    const char* const head = "--perfmoeiqr's Hy4 down row (T 8, 16 experts)";
+    PerfIqrMode res, pool, ali;
+    pool.pool_n = 2;
+    ali.alias_n = 1;
+    const DnHy4Run a = moe_dn_hy4_perf(pl, sortedR, offR, Mtok, 1, E, top_k, res, 0.0, true);
+    const DnHy4Run b = moe_dn_hy4_perf(pl, sortedR, offR, Mtok, 1, E, top_k, pool, 0.0, true);
+    const DnHy4Run c = moe_dn_hy4_perf(pl, sortedR, offR, Mtok, 1, E, top_k, ali, 0.0, true);
+    if (!a.ran || !b.ran || !c.ran) { ok(head, false, "a launch failed (above)"); return; }
+    int64_t npool = 0;
+    for (int64_t e = 0; e < E; ++e) npool += pool.pooled(e);
+    ok(fmt("%s: resident", head).c_str(), a.unwritten == 0 && a.vs_stacked == 0 && a.host_ptrs == 0 && a.distinct == E,
+       fmt("%lld outputs unwritten, %lld differ from the stacked plane's, %lld of %lld entries on the host, %lld distinct",
+           (long long)a.unwritten, (long long)a.vs_stacked, (long long)a.host_ptrs, (long long)E, (long long)a.distinct));
+    ok(fmt("%s: R4D_PERF_IQR_POOL=2", head).c_str(),
+       npool > 0 && b.host_ptrs == npool && b.unwritten == 0 && b.vs_stacked == 0 && b.fnv == a.fnv,
+       fmt("%lld entries on the host (%lld pooled), %lld unwritten, %lld differ from the stacked plane's, output %s resident's",
+           (long long)b.host_ptrs, (long long)npool, (long long)b.unwritten, (long long)b.vs_stacked,
+           b.fnv == a.fnv ? "==" : "!="));
+    ok(fmt("%s: R4D_PERF_IQR_ALIAS_N=1", head).c_str(),
+       c.distinct == 2 && c.host_ptrs == 0 && c.unwritten == 0 && c.vs_stacked == 0 && c.fnv != a.fnv,
+       fmt("%lld distinct entries, %lld unwritten, %lld differ from the stacked plane's, output %s resident's",
+           (long long)c.distinct, (long long)c.unwritten, (long long)c.vs_stacked, c.fnv != a.fnv ? "!=" : "=="));
+}
+
 /* --perfmoe's IQR rows: moe_gemm_iqr at Qwen3.8-Flash-Next's per-rank shapes (gate_up 768:512 rows
  * by 2560 in two parts, gathered by token; down 2560 rows by 384:256, sorted rows), every expert
  * its own buffer of random codes, at three, four and five bits. R4D_PERF_IQR_SHAPE=hy4 swaps in
@@ -8745,6 +9183,10 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
      * 16-row token tiles, by class */
     int64_t rows_c[2] = { 0, 0 }, used_c[2] = { 0, 0 }, ent_c[2] = { 0, 0 }, til_c[2] = { 0, 0 };
     int64_t rmax = 0;
+    /* where the experts live: R4D_PERF_IQR_POOL, _ALIAS, _ALIAS_N (PerfIqrMode) */
+    const PerfIqrMode md = PerfIqrMode::from_env();
+    /* every routing's experts used and pooled experts used, for the bytes a launch reads */
+    double used_mean = 0.0, pooled_mean = 0.0;
     for (int64_t ri = 0; ri < rot; ++ri) {
         std::vector<std::vector<int32_t>> rows_of((size_t)E);
         for (int64_t t = 0; t < Mtok; ++t) {
@@ -8773,6 +9215,8 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
             off[(size_t)e] = (int32_t)sorted.size();
             sorted.insert(sorted.end(), rows_of[(size_t)e].begin(), rows_of[(size_t)e].end());
             const size_t n = rows_of[(size_t)e].size();
+            used_mean += n ? 1.0 / (double)rot : 0.0;
+            pooled_mean += n && md.pooled(e) ? 1.0 / (double)rot : 0.0;
             if (ri == 0) {
                 runs += n ? 1 : 0;
                 runs1 += n == 1 ? 1 : 0;
@@ -8793,6 +9237,8 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
     std::printf("  runs: longest %lld rows; the run map's entries %lld (64 rows each), 16-row token "
                 "tiles %lld (%.0f %% filled)\n", (long long)rmax, (long long)(ent_c[0] + ent_c[1]),
                 (long long)(til_c[0] + til_c[1]), 100.0 * (double)Tr / (16.0 * (double)(til_c[0] + til_c[1])));
+    std::printf("  experts used a routing: %.1f (mean of %lld), of them pooled %.1f (pool 1 in %lld)\n",
+                used_mean, (long long)rot, pooled_mean, (long long)md.pool_n);
     /* R4D_PERF_IQR_B: one code width instead of three; R4D_PERF_IQR_PROJ: 0 gate_up, 1 down alone;
      * R4D_PERF_IQR_SHAPE: hy4 for Hy4-flash's gate_up at TP2, K 1536 as its container has it;
      * R4D_PERF_IQR_PINS: the prefill maps timed in turn (r4d_moe_iqr_pin_map_tiles's values, comma
@@ -8840,6 +9286,8 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
             void* stb[2];
             RadLayout lw[2], ls[2];
             bool good = true;
+            std::vector<void*> hostp;     /* pooled experts' pinned blocks */
+            size_t exp_bytes = 0;         /* an expert's codes and scales as stored */
             for (int q = 0; q < 2 && good; ++q) {
                 const int64_t n = Nc[q], k = Kc[q], cnt = (E + 1 - q) / 2;
                 Planes p;
@@ -8874,6 +9322,11 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                     good = false;
                     break;
                 }
+                if (q == 0) {
+                    exp_bytes = wq.size() + wsc.size();
+                    std::printf("  %s B=%d: an expert stored as %zu code-plane + %zu scale bytes (codes alone %lld)\n",
+                                P.what, B, wq.size(), wsc.size(), (long long)(n * k * B / 8));
+                }
                 /* every expert its own bytes: one plane a class, an entry a 256-aligned stride */
                 const size_t wb = (wq.size() + 255) / 256 * 256, sb = (wsc.size() + 255) / 256 * 256;
                 uint8_t* dw = (uint8_t*)dalloc(wb * (size_t)cnt);
@@ -8883,18 +9336,24 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 for (int64_t j = 0; j < cnt; ++j) {
                     st_memcpy(dw + (size_t)j * wb, wq.data(), wq.size(), hipMemcpyHostToDevice);
                     st_memcpy(dsc + (size_t)j * sb, wsc.data(), wsc.size(), hipMemcpyHostToDevice);
-                    /* R4D_PERF_IQR_ALIAS: every expert of a class the same bytes (read from cache):
-                     * what the launch costs without its weight traffic */
-                    const size_t ja = std::getenv("R4D_PERF_IQR_ALIAS") ? 0 : (size_t)j;
-                    wp[(size_t)j] = dw + ja * wb;
-                    sp[(size_t)j] = dsc + ja * sb;
                 }
+                for (int64_t j = 0; j < cnt && good; ++j) {
+                    wp[(size_t)j] = perf_iqr_place(md, dw, wb, wb, j, 2 * j + q, hostp);
+                    sp[(size_t)j] = perf_iqr_place(md, dsc, sb, sb, j, 2 * j + q, hostp);
+                    good = wp[(size_t)j] && sp[(size_t)j];
+                }
+                if (!good) break;
                 wt[q] = dalloc(wp.size() * sizeof(void*));
                 stb[q] = dalloc(sp.size() * sizeof(void*));
                 st_memcpy(wt[q], wp.data(), wp.size() * sizeof(void*), hipMemcpyHostToDevice);
                 st_memcpy(stb[q], sp.data(), sp.size() * sizeof(void*), hipMemcpyHostToDevice);
             }
-            if (!good) { std::printf("  %s B=%d: layout or allocation failed\n", P.what, B); dfree_all(); return; }
+            if (!good) {
+                std::printf("  %s B=%d: layout or allocation failed\n", P.what, B);
+                for (void* h : hostp) (void)hipHostFree(h);
+                dfree_all();
+                return;
+            }
             const int64_t Ma = P.srt ? Tr : Mtok;
             std::vector<int8_t> ha((size_t)(Ma * K));
             std::vector<float> has((size_t)(Ma * nkb), 0.01f);
@@ -9007,15 +9466,25 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 uint64_t hsh = 1469598103934665603ull;
                 for (uint8_t b8 : hy) { hsh ^= b8; hsh *= 1099511628211ull; }
                 if (pi == 0) h0 = hsh;
+                /* the bytes a launch reads: its routing's experts as stored, the activation and its
+                 * scales, and the output it writes (mean over the routings) */
+                const double rbytes = used_mean * (double)exp_bytes + (double)(Ma * K) +
+                                      (double)(Ma * nkb * 4) + (double)(Tr * N * 2);
                 std::printf("  moe_gemm_iqr %-24s B=%d tiles %d %8.1f us a launch (%.1f..%.1f)  %6.1f TFLOP/s  "
-                            "%6.1f GB/s of codes  fnv %016llx%s\n", P.what, B, pins[pi], us, tv[0], tv[4],
-                            flop / (us * 1e6), wbytes / (us * 1e3), (unsigned long long)hsh,
+                            "%6.1f GB/s of codes  %6.1f GB/s real (%.1f MB)  fnv %016llx%s\n", P.what, B, pins[pi], us, tv[0], tv[4],
+                            flop / (us * 1e6), wbytes / (us * 1e3), rbytes / (us * 1e3), rbytes / 1e6, (unsigned long long)hsh,
                             pi == 0 ? "" : hsh == h0 ? "  == first" : "  DIFFERS");
             }
             if (pin_long) pin_long(0);
+            for (void* h : hostp) (void)hipHostFree(h);
             dfree_all();
         }
     dfree_all();
+    /* R4D_PERF_IQR_SHAPE=hy4 and R4D_PERF_IQR_PROJ unset or 1 (#296): Hy4-flash's routed down at
+     * TP2 over the same routings, the row the engine serves it with (moe_gemm_w4a8i8, w4nl64a8i8h:
+     * moe_down_dec_kernel in the decode band). */
+    if (hy4 && (onlyP < 0 || onlyP == 1))
+        (void)moe_dn_hy4_perf(pl, sortedR, offR, Mtok, iters, E, top_k, md, used_mean);
 }
 
 /* The rotated int8 trunk against the f32 product it approximates. i8a8_numeric's reference uses
@@ -20113,6 +20582,60 @@ static void moe_down_mt_case(const Plugin& pl, int64_t Mtok) {
                       std::to_string(first / N) + " column " + std::to_string(first % N)
                 : "the 32-row block's bytes");
     }
+    /* K-59's `dmt` axis (rad-tune's): the two M tiles a block reached by the parameter with the test
+     * hook off, over the 32-row block's bytes, and a value that is neither refused rather than taken
+     * as the rule. */
+    {
+        auto run_axis = [&](long long dm, std::vector<uint16_t>& out, int& rca) {
+            std::vector<RadParam> p2;
+            RadArgs a2 = args_with(ps, a, "dmt", dm, p2);
+            st_memcpy(d_y, poison.data(), poison.size() * 2, hipMemcpyHostToDevice);
+            rca = r->launch(&a2, (RadStream) nullptr);
+            const bool fine = rca == RAD_OK && st_stream_sync(nullptr) == hipSuccess;
+            if (fine) st_memcpy(out.data(), d_y, out.size() * 2, hipMemcpyDeviceToHost);
+            return fine;
+        };
+        for (const long long dm : { 2LL, 4LL }) {
+            const std::string what = std::string(nm) + ": the dmt axis takes " +
+                                     std::to_string(dm) + " M tiles a block";
+            std::vector<uint16_t> y2((size_t)(Tr * N));
+            int rca = 0;
+            if (!run_axis(dm, y2, rca)) {
+                ok(what.c_str(), false, "launch failed rc " + std::to_string(rca));
+                continue;
+            }
+            int64_t diff = 0;
+            for (size_t i = 0; i < y2.size(); ++i) diff += y2[i] != y0[i];
+            ok(what.c_str(), diff == 0,
+               diff ? std::to_string(diff) + " of " + std::to_string(y2.size()) +
+                          " elements differ from the 32-row block's"
+                    : "the 32-row block's bytes");
+        }
+        std::vector<uint16_t> y2((size_t)(Tr * N));
+        int rca = 0;
+        run_axis(8, y2, rca);
+        ok((std::string(nm) + ": the dmt axis at eight tiles is refused").c_str(),
+           rca == RAD_E_UNSUPPORTED, "rc " + std::to_string(rca) + " for a value that is neither 2 nor 4");
+    }
+    /* K-59: what the axis is worth at this shape -- the two blocks, three rounds each, the order
+     * rotated so a clock ramp falls on both. */
+    {
+        auto us_of = [&](long long dm) {
+            std::vector<RadParam> p2;
+            RadArgs a2 = args_with(ps, a, "dmt", dm, p2);
+            return st_time_us([&](int) { r->launch(&a2, (RadStream) nullptr); }, 8, nullptr);
+        };
+        std::vector<double> u2, u4;
+        for (int round = 0; round < 3; ++round) {
+            if (round & 1) { u4.push_back(us_of(4)); u2.push_back(us_of(2)); }
+            else           { u2.push_back(us_of(2)); u4.push_back(us_of(4)); }
+        }
+        auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        const double m2 = med(u2), m4 = med(u4);
+        std::printf("  dmt timing\tdmt 2 %8.1f us  dmt 4 %8.1f us  (dmt 4 is %+.1f%%)\n", m2, m4,
+                    100.0 * (m4 - m2) / m2);
+        std::fflush(stdout);
+    }
     dfree_all();
 }
 
@@ -24304,7 +24827,9 @@ static void moefuse_perf(const Plugin& pl, int64_t rows, int iters) {
  * weight + input + output and its TFLOP/s; weights rotate over copies past the last-level cache,
  * as in bf16_perf. */
 /* pad: x's pitch past K. 5 stages x a value at a time in the staged prefill form; 0 at a K that is
- * a multiple of 8 stages it 16 bytes at a time, as the router's contiguous rows do. */
+ * a multiple of 8 stages it 16 bytes at a time, as the router's contiguous rows do. In the verify
+ * form (17-63 rows at N 512+, 32-63 at N 256-511) an even pitch and K stage 4 bytes at a time,
+ * an odd one 2 bytes; above 56 rows only the 2-byte staging takes it. */
 static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int iters, bool timed,
                       int64_t pad = 5) {
     const RadKernelInfo* r = find(pl, "gemm_nt_f32_bf16");
@@ -24370,11 +24895,12 @@ static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int ite
             std::memcpy(&want[(size_t)(row * yp + c) * 4], &lane[0], 4);
         }
     const bool same = rc == RAD_OK && got == want;
+    const std::string pitch = pad == 5 ? "" : pad ? fmt(" (pitch K+%lld)", (long long)pad) : " (pitch K)";
     size_t first = 0;
     if (rc == RAD_OK && !same)
         while (first < got.size() && got[first] == want[first]) ++first;
     ok(fmt("gemm_nt_f32 at M=%lld N=%lld K=%lld%s: byte-identical to the host arithmetic",
-           (long long)M, (long long)N, (long long)K, pad == 5 ? "" : " (pitch K)").c_str(),
+           (long long)M, (long long)N, (long long)K, pitch.c_str()).c_str(),
        same, rc != RAD_OK ? fmt("rc=%d", rc) : same ? "" : fmt("first byte %zu", first));
     if (!timed && same) {
         ts[1].dtype = RAD_BF16;
@@ -24388,7 +24914,7 @@ static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int ite
         std::vector<uint8_t> packed_y(ybytes);
         if (rc == RAD_OK) st_memcpy(packed_y.data(), d_y, ybytes, hipMemcpyDeviceToHost);
         ok(fmt("gemm_nt_f32 stored bf16 vs widened f32 at M=%lld N=%lld K=%lld%s",
-               (long long)M, (long long)N, (long long)K, pad == 5 ? "" : " (pitch K)").c_str(),
+               (long long)M, (long long)N, (long long)K, pitch.c_str()).c_str(),
            rc == RAD_OK && packed_y == got);
     }
     if (timed && rc == RAD_OK) {
@@ -26419,6 +26945,14 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
      * inside the decode band. */
     const int64_t map_bytes = (1 + 2 * (ne + Tr / 16 + 2)) * 4;
     void* d_map = dalloc((size_t)map_bytes);
+    /* The down projection against an int8 activation (the engine's routed down at decode), split
+     * under W2: the plain bytes in two launches. A class's experts are stacked in one plane. */
+    if (act8 == 1 && sh.sorted_a && sh.parts == 1)
+        moe_w2_split_case(what, r, ts, ps, d_y, off, ne, Tr, N, false, [&](int64_t e) {
+            const int c = (int)(e & 1);
+            const size_t per = wq[c].size() / (size_t)nec[c];
+            return std::make_pair((void*)((char*)d_w[c] + (size_t)(e / 2) * per), per);
+        });
 
     /* The reference, once: every form must reproduce it. Rows are independent. */
     std::vector<double> ref((size_t)(Tr * N), 0.0);
@@ -26527,6 +27061,18 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
      * the sorted operand). */
     const bool fk2 = !sh.sorted_a && g64 && sh.K0 % 256 == 0 && sh.K1 % 256 == 0;
     moe_dec_variants(pl, r, a, d_y, (size_t)(Tr * N), fk2, what);
+    /* K-59's `dmt` axis: only the w4nl64a8i8h dtype's launch builds both M tiles a block of the
+     * 256-column down tile, so every other dtype of these rows -- and a shape whose down tile is
+     * not wide -- refuses the pin rather than taking the rule as if it were the pin. */
+    if ((act8 && dt != std::string("w4nl64a8i8h")) || w8 || (act8 && !dn_wide)) {
+        std::vector<RadParam> pd = ps;
+        pd.push_back(PI("dmt", 4));
+        RadArgs ad = a;
+        ad.p = pd.data(); ad.n_p = (int)pd.size();
+        const int rc = r->launch(&ad, nullptr);
+        ok((what + ": the dmt axis is refused").c_str(), rc == RAD_E_UNSUPPORTED,
+           "rc=" + std::to_string(rc));
+    }
     if (!four) return;
 
     /* The same experts as four classes by number mod 4 (`moe_gemm_q_mod4`): each parity table read
@@ -26592,6 +27138,46 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     moe_aligned_down_tile(pl, r4, a4, d_y, d_map, map_bytes, (size_t)(Tr * N), two_cls[1],
                           dn_wide, ne, what4);
     moe_dec_variants(pl, r4, a4, d_y, (size_t)(Tr * N), fk2, what4);
+    /* K-59's `dmt` axis on the four-class twin, the shape where both M tiles a block are built:
+     * the 64-row block's bytes against the rule's, through this row's own launcher. */
+    if (act8 == 1 && dn_wide && !two_cls[0].empty()) {
+        std::vector<RadParam> p4d = ps4;
+        p4d.push_back(PI("dmt", 4));
+        RadArgs a4d = a4;
+        a4d.p = p4d.data(); a4d.n_p = (int)p4d.size();
+        a4d.scratch = d_map; a4d.scratch_bytes = map_bytes;
+        {
+            std::vector<uint16_t> junk((size_t)(Tr * N), 0x7f7fu);
+            st_memcpy(d_y, junk.data(), junk.size() * 2, hipMemcpyHostToDevice);
+        }
+        const int rc = r4->launch(&a4d, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) {
+            ok((what4 + ": the dmt axis at four").c_str(), false, "launch rc=" + std::to_string(rc));
+        } else {
+            std::vector<uint16_t> got((size_t)(Tr * N));
+            st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
+            int64_t diff = 0;
+            for (size_t i = 0; i < got.size(); ++i) diff += got[i] != two_cls[0][i];
+            ok((what4 + ": the dmt axis at four, the 64-row block, byte for byte" +
+                " with the rule").c_str(),
+               diff == 0, std::to_string(diff) + " of " + std::to_string(Tr * N) +
+                             " elements differ");
+        }
+    }
+    /* A value the axis does not name is refused on the shape that does read it, not read as the
+     * rule (the misspelt-pin case the review named). */
+    if (act8 == 1 && dn_wide && !two_cls[0].empty()) {
+        std::vector<RadParam> p4x = ps4;
+        p4x.push_back(PI("dmt", 8));
+        RadArgs a4x = a4;
+        a4x.p = p4x.data(); a4x.n_p = (int)p4x.size();
+        a4x.scratch = d_map; a4x.scratch_bytes = map_bytes;
+        const int rc = r4->launch(&a4x, nullptr);
+        st_stream_sync(nullptr);
+        ok((what4 + ": a dmt value the tile does not name is refused").c_str(),
+           rc == RAD_E_UNSUPPORTED, "rc=" + std::to_string(rc));
+    }
 }
 
 static void moe_w6_cases(const Plugin& pl) {
@@ -36041,16 +36627,16 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                 t.stride[0] = pitch;
                 return t;
             };
-            auto prm = [&](int64_t m, long long mb, long long chain, bool gate) {
+            auto prm = [&](int64_t m, long long mb, long long chain, bool gate, long long stage) {
                 std::vector<RadParam> ps = { PI("M", m), PI("heads", H), PI("k_dim", kd), PI("v_dim", vd),
                                              PI("latent_dim", L), PS("dtype", "bf16"), PI("mb", mb),
-                                             PI("chain", chain) };
+                                             PI("chain", chain), PI("stage", stage) };
                 if (!gate) ps.push_back(PS("mode", mode));
                 return ps;
             };
             /* y of rows [r0, r0 + m) through `r`, packed on the host */
             auto launch = [&](const RadKernelInfo* r, int64_t r0, int64_t m, long long mb, long long chain,
-                              bool pitched, bool gate) {
+                              bool pitched, bool gate, long long stage = 0) {
                 const int64_t xp = pitched ? XW + 3 : XW, wp = pitched ? L + 3 : L,
                               gp = pitched ? GW + 3 : GW, ypt = pitched ? YW + 3 : YW;
                 uint16_t* y = (uint16_t*)dalloc((size_t)(m * ypt + 8) * 2) + (pitched ? 1 : 0);
@@ -36058,7 +36644,7 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                                               T2(pitched ? pw : dw, WR, L, wp) };
                 if (gate) ts.push_back(T2((pitched ? pg : dg) + r0 * gp, m, GW, gp));
                 ts.push_back(T2(y, m, YW, ypt));
-                std::vector<RadParam> ps = prm(m, mb, chain, gate);
+                std::vector<RadParam> ps = prm(m, mb, chain, gate, stage);
                 run_case(r, ts, ps);
                 std::vector<uint16_t> o((size_t)(m * YW)), rowb((size_t)ypt);
                 for (int64_t i = 0; i < m; ++i) {
@@ -36076,18 +36662,19 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
             std::string where;
             for (const long long chain : { 0, 1 })
                 for (const long long mb : { 0, 1, 2, 4, 8 })
-                    for (const int64_t m : { M, (int64_t)9 }) {
-                        const auto o = launch(row, 0, m, mb, chain, false, false);
-                        if (!std::equal(o.begin(), o.end(), alone.begin())) {
-                            same = false;
-                            where = fmt("M %lld mb %lld chain %lld", (long long)m, mb, chain);
+                    for (const long long stage : { 0, 1 })   /* K-50: the staged expansion (0) and kvp_body's (1) */
+                        for (const int64_t m : { M, (int64_t)9 }) {
+                            const auto o = launch(row, 0, m, mb, chain, false, false, stage);
+                            if (!std::equal(o.begin(), o.end(), alone.begin())) {
+                                same = false;
+                                where = fmt("M %lld mb %lld chain %lld stage %lld", (long long)m, mb, chain, stage);
+                            }
                         }
-                    }
             const auto tail = launch(row, 5, M - 5, 0, 0, false, false);
             if (!std::equal(tail.begin(), tail.end(), alone.begin() + 5 * YW)) { same = false; where = "rows 5.."; }
             const auto pit = launch(row, 0, M, 0, 0, true, false);
             if (pit != alone) { same = false; where = "pitched"; }
-            ok(fmt("mla_project_kv %s heads %lld: a token's bytes do not depend on M, mb, the chained form or "
+            ok(fmt("mla_project_kv %s heads %lld: a token's bytes do not depend on M, mb, stage, the chained form or "
                    "the operand layout", mode, (long long)H).c_str(), same, where);
             if (ab) continue;
             /* the fused gate against gate_mul over the expansion */
@@ -36103,11 +36690,15 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
             bool fsame = true;
             for (const long long chain : { 0, 1 })
                 for (const long long mb : { 0, 1, 4, 8 })
-                    for (const bool pitched : { false, true }) {
-                        if (pitched && (chain || mb)) continue;
-                        const auto o = launch(fused, 0, M, mb, chain, pitched, true);
-                        if (o != want) { fsame = false; where = fmt("mb %lld chain %lld%s", mb, chain, pitched ? " pitched" : ""); }
-                    }
+                    for (const long long stage : { 0, 1 })
+                        for (const bool pitched : { false, true }) {
+                            if (pitched && (chain || mb || stage)) continue;
+                            const auto o = launch(fused, 0, M, mb, chain, pitched, true, stage);
+                            if (o != want) {
+                                fsame = false;
+                                where = fmt("mb %lld chain %lld stage %lld%s", mb, chain, stage, pitched ? " pitched" : "");
+                            }
+                        }
             const auto o9 = launch(fused, 0, 9, 0, 1, false, true);
             if (!std::equal(o9.begin(), o9.end(), want.begin())) { fsame = false; where = "M 9 chained"; }
             ok(fmt("mla_expand_gate heads %lld == mla_project_kv expand + gate_mul, bit for bit", (long long)H).c_str(),
@@ -39067,6 +39658,8 @@ static void device_phase(const Plugin& pl) {
                 /* the run-tile grid: a decode step's rows */
                 { "decode gate/up", 4, 16, 128, 64, 4, 3, 768, 512, 2560, 2560, 2, false, 0 },
                 { "decode gate/up, a dropped slot", 4, 16, 128, 64, 4, 3, 768, 512, 2560, 2560, 2, false, 1 },
+                /* no tile at all: every slot dropped, the grid's blocks find none */
+                { "verify gate/up, every slot dropped", 4, 16, 128, 512, 4, 64, 512, 256, 1280, 1280, 2, false, 256 },
                 { "decode down", 4, 16, 256, 64, 4, 3, 2560, 2560, 512, 256, 1, true, 0 },
                 { "verify gate/up, runs of several rows", 4, 16, 128, 16, 4, 6, 768, 512, 2560, 2560, 2, false, 2 },
                 { "verify down", 3, 16, 256, 16, 4, 6, 2560, 2560, 512, 256, 1, true, 2 },
@@ -39099,7 +39692,11 @@ static void device_phase(const Plugin& pl) {
                 { "prefill down", 6, 16, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
                 { "prefill down", 2, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
             };
+            const int w2_before = g_w2_split;
             for (const MoeIqrShape& sh : kIqr) moe_iqr_case(pl, sh);
+            /* The decode grid's shapes above took the W2 split (r4d_selftest_w2.h). */
+            ok("moe_gemm_iqr: W2 split launches ran on the decode grid", g_w2_split - w2_before >= 8,
+               fmt("%d shapes split, %d did not read the operand", g_w2_split - w2_before, g_w2_whole));
             /* a large prefill pass: the packed map's bytes against the run map's, at four bits and
              * at three (Hy4-flash's routed gate_up) */
             moe_iqr_pack_case(pl, 2048, false);
@@ -39114,6 +39711,8 @@ static void device_phase(const Plugin& pl) {
         if ((w4 || w4m || w8 || w8m) && !g_case)
             std::printf("\nthe grouped MoE GEMM against an int8 activation, against a host decode\n");
         if (w4) {
+            /* --perfmoeiqr's Hy4 down row and its expert placement modes (#296) */
+            perf_moe_iqr_rows_case(pl);
             /* One-token routing at the integer grid: the rows kernel beside the pinned forms. */
             moe_w4_gemm(pl, 8, { "HYV3 gate/up", 1536, 2048, 1536, 2048, 2, 128 }, 0, false, false,
                         8, 1);
@@ -39122,9 +39721,11 @@ static void device_phase(const Plugin& pl) {
             moe_w4_gemm(pl, 8, { "small mixed down", 256, 256, 128, 128, 1, 3, true }, 0, false,
                         false, 8, 1);
             /* a large prefill pass: the down tile's 64-row block against the 32-row block */
+            moe_down_mt_case(pl, 2048);
             moe_down_mt_case(pl, 4096);
             moe_down_mt_case(pl, 8192);
         }
+        const int w2_before8 = g_w2_split;
         for (const MoeW4Shape& sh : kShapes8)
             for (const int64_t t : { (int64_t)24, (int64_t)200, (int64_t)600 }) {
                 /* And the activation's scale per 256 of K where every class's K is whole ones. */
@@ -39137,6 +39738,12 @@ static void device_phase(const Plugin& pl) {
                     if (w8 || w8m) moe_w4_gemm(pl, t, sh, 0, false, w8m, 2, 2, ag);
                 }
             }
+        /* The down shapes inside the decode band took the W2 split (r4d_selftest_w2.h). */
+        if (w4 || w4m)
+            ok("moe_gemm_w4a8i8: W2 split launches ran on the sorted operand's decode kernel",
+               g_w2_split - w2_before8 >= 1,
+               fmt("%d launches split, %d did not read the operand so far", g_w2_split - w2_before8,
+                   g_w2_whole));
     }
 
     if (sel("glm_index_layout")) glm_index_layout_check(pl);
@@ -39293,6 +39900,21 @@ static void device_phase(const Plugin& pl) {
         f32_forms(pl, 400, 256, 3072, 0, false, 0);
         f32_forms(pl, 1024, 128, 3072, 0, false);
         f32_forms(pl, 775, 130, 1000, 0, false, 0);
+        /* The verify form (x staged transposed: 17-63 rows from N 512, 32-63 at N 256-511) at the
+         * router's widths a rank, K 3072, x's rows contiguous and padded, each side of its bounds
+         * (N 128 and 255, N 256 at 31 rows and N 511 at 17 stay on 8x1); and short of a whole
+         * stage and step, N no multiple of 4. Above 56 rows x's contiguous rows (4-byte staging)
+         * keep 8x1 and a pitch K+5 (2-byte staging) does not: N 512 at 56 and 57 rows, both. */
+        f32_forms(pl, 32, 128, 3072, 0, false, 0);
+        f32_forms(pl, 32, 255, 3072, 0, false, 0);
+        f32_forms(pl, 31, 256, 3072, 0, false, 0);
+        f32_forms(pl, 32, 256, 3072, 0, false, 0);
+        f32_forms(pl, 17, 511, 3072, 0, false, 8);
+        f32_forms(pl, 17, 512, 3072, 0, false, 8);
+        f32_forms(pl, 63, 259, 1000, 0, false, 0);
+        f32_forms(pl, 56, 512, 3072, 0, false, 0);
+        f32_forms(pl, 57, 512, 3072, 0, false, 0);
+        f32_forms(pl, 57, 512, 3072, 0, false);
     }
     if (sel("dsa_score_fp8")) {
         dsa_score_check(pl, 1, 17);
@@ -40267,7 +40889,10 @@ static void usage(void) {
                 "             geometry and routing, synthetic resident weights; auto and pinned forms.\n"
                 "  --perfmoeiqr M [iters] [experts] [top_k] [draw] [routings]:  --perfmoe's IQR\n"
                 "             rows alone (moe_gemm_iqr at Qwen3.8-Flash-Next's per-rank shapes;\n"
-                "             R4D_PERF_IQR_SHAPE=hy4 for Hy4-flash's gate_up at TP2, K 1536); the\n"
+                "             R4D_PERF_IQR_SHAPE=hy4 for Hy4-flash's gate_up at TP2, K 1536, and\n"
+                "             its routed down through moe_gemm_w4a8i8 on the same routings;\n"
+                "             R4D_PERF_IQR_POOL=n about one expert in n in pinned host memory,\n"
+                "             R4D_PERF_IQR_ALIAS_N=n expert j reading expert j %% n's bytes); the\n"
                 "             routing draws from `draw` of the experts (0 or default: all), fewer\n"
                 "             giving longer runs of rows an expert, and the launches take\n"
                 "             `routings` different routings in turn (default 1; several read the\n"

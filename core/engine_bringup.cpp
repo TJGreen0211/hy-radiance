@@ -31,6 +31,7 @@
 #include "runtime/arena.h"
 #include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
+#include "runtime/w2.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
 #include "text/token_view.h"
@@ -308,7 +309,10 @@ int64_t Engine::host_margin_bytes() const {
 
 /* See engine_hostmem.h. */
 bool lockable_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
-                   std::string* why) {
+                   std::string* why, int64_t* short_by) {
+    int64_t no_short = 0;
+    if (!short_by) short_by = &no_short;
+    *short_by = -1;
     long long locked_kb = 0;
     unsigned long long caps = 0;
     {
@@ -329,6 +333,7 @@ bool lockable_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
     }
     if (const int64_t avail = meminfo_bytes("MemAvailable");
         avail >= 0 && avail - still - margin < need) {
+        *short_by = need - (avail - still - margin);
         *why = fmt("%s of memory is available, %s more is still to be allocated (the pinned host "
                    "pools, the prefix cache's host tier, the checkpoint slots and the host "
                    "activation arenas), and this wants %s with %s to spare "
@@ -340,6 +345,7 @@ bool lockable_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
     bool fits = true;
     memory_cgroups([&](const std::string& dir, int64_t room) {
         if (room - still - margin >= need) return true;
+        *short_by = need - (room - still - margin);
         *why = fmt("the memory cgroup at %s leaves %s, %s more is still to be allocated, "
                    "and this wants %s with %s to spare (--host-headroom-mib)", dir.c_str(),
                    humanb(room).c_str(), humanb(still).c_str(), humanb(need).c_str(),
@@ -348,6 +354,15 @@ bool lockable_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
         return false;
     });
     return fits;
+}
+
+/* #273: a fatal lockable_room that waits up to --host-memory-wait-s for a small shortfall, which
+ * after the stuck-device exit is the old process's memory not yet given back (wait_for_room). */
+bool Engine::host_room(int64_t need, int64_t still, int64_t margin, bool mlocks,
+                       std::string* why) const {
+    return wait_for_room(
+        [&](std::string* w, int64_t* s) { return lockable_room(need, still, margin, mlocks, w, s); },
+        need + still + margin, cfg_.host_memory_wait_s * 1000, 5000, why);
 }
 
 /* The most lockable_room(need, still, margin, false) admits, and in `limit` the bound that
@@ -623,10 +638,14 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         emb_why = "no table only embed_lookup reads (an output head tied to it reads it too, "
                   "whole, every step)";
     } else if (emb == TablePlacement::Ram) {
-        if (!emb_room()) {
+        /* Asked for, or in a fleet, a refusal stops startup, so a small shortfall is waited out
+         * (host_room); by default the card takes it instead. */
+        const bool must = emb_asked || broker_;
+        if (must ? !host_room(emb_pin, pools_still, host_margin_bytes(), false, &emb_room_why)
+                 : !emb_room()) {
             /* In a fleet the claim left it out already (Engine::plan): on the card it would come
              * out of the cache's floor. */
-            if (emb_asked || broker_) {
+            if (must) {
                 RAD_ERR("--embedding-placement ram: the token embedding (%s a rank, pinned on "
                         "every rank) cannot be held in host memory: %s. Use vram.",
                         humanb(emb_max).c_str(), emb_room_why.c_str());
@@ -667,8 +686,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         }
         std::string why;
         const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
-        if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
-                           host_margin_bytes(), false, &why)) {
+        if (!host_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
+                       host_margin_bytes(), false, &why)) {
             RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
                     "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
                     why.c_str());
@@ -787,8 +806,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     } else {
         std::string card_why, ram_why;
         const bool card = ng == TablePlacement::Auto && ngram_device && card_holds(&card_why);
+        /* Asked for, a refusal stops startup, so a small shortfall is waited out (host_room);
+         * auto falls to the container instead. */
         const bool room =
-            !card && lockable_room(need, still, host_margin_bytes(), !ngram_device, &ram_why);
+            !card && (ng == TablePlacement::Ram
+                          ? host_room(need, still, host_margin_bytes(), !ngram_device, &ram_why)
+                          : lockable_room(need, still, host_margin_bytes(), !ngram_device, &ram_why));
         if (ng == TablePlacement::Ram) {
             if (!room) {
                 RAD_ERR("--ngram-placement ram: the n-gram table (%s) cannot be held in memory as "
@@ -1953,17 +1976,39 @@ int Engine::plan() {
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             VramFacts f{};
-            /* One hardware queue's VRAM, measured as the difference between creating the first and
-             * the second queue (the runtime's one-time setup lands on the first, and is charged to
-             * `already held`). The compute stream, the mover's and a second lane are created after
-             * this reading, and the driver backs each with VRAM beyond its ring. */
+            /* One hardware queue's VRAM, measured as the drop in free VRAM over opening streams
+             * (vram_queue_cost). A stream handed one of the card's kept queues (the kernel inits'
+             * streams', on the AQL backend) allocates nothing, so the probe opens streams until two
+             * of them opened a fresh queue and takes the smaller drop. One fresh queue is not
+             * enough: the runtime makes a one-time allocation of 140 MiB with the first queue that
+             * finds room for it on the card, and a start that opened its first queues while the
+             * previous process's VRAM was still being released (a lane handing the cards on) found
+             * none, so the allocation landed here: one start in eight measured 175 MiB a queue,
+             * and the card lost ~300 expert slots (notes/backlog/measurements/vram-queue-probe.md).
+             * The compute stream, the mover's and a second lane are created after this reading
+             * and take these kept queues first. */
+            int probe_extra = 0;   /* kept queues past the two the probe used to leave (below) */
             {
-                RadStream q[2] = { nullptr, nullptr };
-                RadDeviceProps a{}, b{};
-                if (rad_stream_create(&q[0], 0) >= 0 && rad_dev_props(r->device, &a) >= 0 &&
-                    rad_stream_create(&q[1], 0) >= 0 && rad_dev_props(r->device, &b) >= 0)
-                    f.queue_bytes = std::max<int64_t>(a.vram_free - b.vram_free, 0);
-                for (RadStream s : q) if (s) rad_stream_destroy(s);
+                int open = 0, kept = 0;
+                dev_stream_counts(r->device, &open, &kept);
+                std::vector<RadStream> q;
+                std::vector<int64_t> rd;
+                RadDeviceProps p{};
+                if (rad_dev_props(r->device, &p) >= 0) rd.push_back(p.vram_free);
+                QueueProbe qp;
+                while (!rd.empty() && qp.fresh < 2 && (int)q.size() < kept + 2) {
+                    RadStream st = nullptr;
+                    if (rad_stream_create(&st, 0) < 0) break;
+                    q.push_back(st);
+                    if (rad_dev_props(r->device, &p) < 0) break;
+                    rd.push_back(p.vram_free);
+                    qp = vram_queue_cost(rd);
+                }
+                f.queue_bytes = qp.bytes;
+                for (RadStream st : q) rad_stream_destroy(st);
+                int kept_after = 0;
+                dev_stream_counts(r->device, &open, &kept_after);
+                probe_extra = std::max(kept_after - std::max(kept, 2), 0);
             }
             f.n_queues = 2 + (r->program.scratch_regions > 1 ? 1 : 0);
             f.queue_scratch = 0;   /* set below, once props are read */
@@ -1984,12 +2029,29 @@ int Engine::plan() {
                     if (w.decl.group.expert >= 0) nl = std::max(nl, (int64_t)w.decl.group.layer + 1);
                 f.n_queues += 1;
                 f.prefetch = xp_device_bytes(wf.expert_unit_max, nl);
+            } else if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && w2_config().on &&
+                       helper_cards_.empty() &&
+                       (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") &&
+                       rad_xp_supported(r->device)) {
+                /* W2's ring and control blocks (core/runtime/w2.h), where its switch is on. Not with
+                 * expert helpers: every pass the ranks may route to the band carries the helper's
+                 * mask, which W2's sort does not take, so no pass would take the form (the block,
+                 * rad_block_moe_fp8.h) and the ring would hold VRAM for nothing. */
+                int64_t nl = r->program.meta.n_layers;
+                for (const WeightInfo& w : r->program.weights)
+                    if (w.decl.group.expert >= 0) nl = std::max(nl, (int64_t)w.decl.group.layer + 1);
+                f.prefetch = w2_device_bytes(wf.expert_unit_max, nl);
             }
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
             f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
+            /* The two-queue probe left max(kept, 2) kept queues on the card, inside this reading,
+             * and the budget has been split with them there. The queues this probe opens past
+             * that, for its second clean reading, are the engine's own streams' queues already
+             * (they take the kept ones first, and `n_queues` charges them): not counted twice. */
+            f.free += (int64_t)std::min(probe_extra, f.n_queues) * f.queue_bytes;
             /* And what of the memory `free` excludes is device code: the code objects this card has
              * loaded, each one whole from its module at its kernel's first launch (module_load in
              * core/device/aql.cpp). The receipt prints it beside `already held`, so a lane can say
@@ -4738,7 +4800,8 @@ int Engine::configure_kv() {
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
             still += slot * cfg_.checkpoint_slots;
         }
-        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
+        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes(),
+                                   cfg_.host_memory_wait_s * 1000));
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -4819,7 +4882,7 @@ int Engine::configure_kv() {
             const int64_t marg = host_reserve_for_floor(
                 want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
                 host_headroom_bytes());
-            if (!lockable_room(want_bytes, 0, marg, false, &why))
+            if (!host_room(want_bytes, 0, marg, false, &why))
                 return refuse("does not fit: " + why);
             if (ck_store_.open(slot, slot * n) != RAD_OK)
                 return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
@@ -5401,6 +5464,21 @@ int Engine::start() {
     /* Expert helpers (E-01): after placement, before any pass is recorded, so recorded passes
      * carry the link's calls as host steps. */
     RAD_TRY(open_helpers());
+    /* "Weg 2" (core/runtime/w2.h), on by default, RADIANCE_W2=0 turns it off: resident experts first on
+     * wide passes, the misses' whole units copied meanwhile on the prefetch's DMA queue (which the
+     * TP1 prefetch above does not share: one of the two is on). Every rank plans and copies its
+     * own half. */
+    if (w2_config().on && !cfg_.deterministic && !helper_cards_.empty())
+        decide("W2", "off", "--expert-helpers: every pass the ranks may route to the helper's band carries "
+                            "its drop mask, which W2's sort does not take");
+    if (const W2Config w2c = w2_config(); w2c.on && !cfg_.deterministic && helper_cards_.empty())
+        for (auto& r : ranks_) {
+            if (r->ctx.xp_on()) continue;
+            RAD_TRY(rad_dev_set(r->device));
+            uint64_t lo[RAD_W2_MAX_POOLS], hi[RAD_W2_MAX_POOLS], st[RAD_W2_MAX_POOLS];
+            const int n = r->mover.pool_ranges(lo, hi, st, RAD_W2_MAX_POOLS);
+            if (n > 0) r->ctx.w2_open(w2c, lo, hi, st, n);
+        }
     /* Expert streaming X1 (b): the mover's paced copies go out from the routed layers' marks
      * (Ctx::xp_mark), which recorded passes then carry. Not beside the TP1 prefetch, which rides
      * on the same dispatch. */

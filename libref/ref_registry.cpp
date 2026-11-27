@@ -531,7 +531,12 @@ static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
 static const RadParamSpec pAttnDense[] = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"),
                                            P_INT("causal"), P_STR("dtype"), P_F64O("scale"),
-                                           P_INTO("max_seqlen"), P_INTO("window"),
+                                           /* A capacity, as libavx and libr4d declare it (the
+                                            * loader refuses a library whose role differs). This
+                                            * kernel reads no bound: it runs on cu_seqlens. */
+                                           { "max_seqlen", RAD_P_INT, RAD_OPTIONAL,
+                                             RAD_PROLE_CAPACITY },
+                                           P_INTO("window"),
                                            P_INTO("cu_div"), P_INTO("block"),
                                            P_INTO("window_right") };
 static const RadOperandSpec oAttnDense[] = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"),
@@ -742,7 +747,9 @@ static const RadParamSpec pMoeGemmQ[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_
 static const RadOperandSpec oMoeGemmQ[] = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                             OPD("sorted_tok"), OPD("expert_offset"),
                                             WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y"),
-                                            OPD_O("split") };
+                                            OPD_O("split"),
+                                            { "w2", RAD_OPD_INOUT, 1 },
+                                            { "w2_tail", RAD_OPD_INOUT, 1 } };
  /* The same op over four classes by expert number mod 4: `w`/`w_scale` class 0 at [N, K],
  * `w_q`/`w_q_scale` class q at [N_q, K_q], expert e at entry e / 4 of class e % 4; how four ranks
  * share the extra block of a five-block expert (as in libr4d's schema). */
@@ -756,7 +763,9 @@ static const RadOperandSpec oMoeGemmQMod4[] = { OPD("a"), OPD_O("a_scale"), WTAB
                                                 OPD("expert_offset"), WTAB("w_1"),
                                                 WTAB("w_1_scale"), WTAB("w_2"), WTAB("w_2_scale"),
                                                 WTAB("w_3"), WTAB("w_3_scale"), OUT("y"),
-                                                OPD_O("split") };
+                                                OPD_O("split"),
+                                            { "w2", RAD_OPD_INOUT, 1 },
+                                            { "w2_tail", RAD_OPD_INOUT, 1 } };
 
 /* With `shared` and `shared_gate`, the shared expert is folded in: y = bf16(shared * act(gate)) +
  * bf16(gathered), scale_rows' fused gate-and-add. `act` (sigmoid or none) applies to the scalar. */
