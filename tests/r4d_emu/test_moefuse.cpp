@@ -493,8 +493,10 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
 
         /* The same launch with a `w2` operand (abi/rad_w2.h): every output above unchanged, and the
          * plan behind the sort held to a host model, over three budgets (none, two units, every
-         * miss up to the ring's eight) and twice in a row (the rank's posts are numbered). */
-        for (int budget = 0; budget < 3; ++budget) {
+         * miss up to the ring's eight) and twice in a row (the rank's posts are numbered). Not on
+         * a shape with E-01's drop mask: the reference above drops those experts, and the W2 form
+         * never runs with a mask (the block takes it only on a pass the helper does not serve). */
+        for (int budget = 0; budget < 3 && !sh.drop; ++budget) {
             W2Rig rig(nl, budget == 0 ? 0 : budget == 1 ? 2 : RAD_W2_MAX_COPY, rng);
             for (int pass = 0; pass < 2; ++pass) {
                 std::vector<int32_t> ids((size_t)M * ip, kPoison), sorted((size_t)T + 4, kPoison),
