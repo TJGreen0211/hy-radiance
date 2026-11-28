@@ -1839,7 +1839,7 @@ TEST(w2_splits_a_decode_passes_routed_layer_into_the_resident_launches_and_a_tai
     for (const RecIssue& i : off.issues) {
         for (const RadOperand& o : i.opd) CHECK(!is_w2(o));
         if (opname(i) == "moe_gemm_q") { ++gemms_off; CHECK_EQ(i.opd.size(), (size_t)9); }
-        if (opname(i) == "router_sigmoid_topk_scatter") CHECK(i.opd.size() <= (size_t)9);
+        if (opname(i) == "router_sigmoid_topk_scatter") CHECK(i.opd.size() <= (size_t)10);   /* ..., mask */
     }
     CHECK_EQ(gemms_off, 4);            /* two MoE layers, gate_up and down */
 

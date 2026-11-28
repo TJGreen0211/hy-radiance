@@ -502,7 +502,7 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
                     inv((size_t)T + 4, kPoison);
                 std::vector<float> w((size_t)M * wp, -7.25f);
                 std::vector<uint16_t> gate((size_t)(M + 2) * gp, kGatePoison);
-                RadTensor tf[10];
+                RadTensor tf[11];
                 std::memcpy(tf, t, sizeof t);
                 tf[2].data = ids.data();
                 tf[3].data = w.data();
@@ -512,15 +512,16 @@ void router_scatter_cases(std::mt19937& rng, int& cases, int& fails) {
                 tf[7].data = sh.gate ? gate.data() : nullptr;
                 tf[8] = tf[4];
                 tf[8].data = pass ? inv.data() : nullptr;
-                tf[9] = RadTensor{};
-                tf[9].data = &rig.L;
-                tf[9].dtype = RAD_U8;
-                tf[9].rank = 1;
-                tf[9].shape[0] = (int64_t)sizeof(RadW2Layer);
-                tf[9].stride[0] = 1;
+                tf[9] = RadTensor{};               /* E-01's drop mask: none with the block */
+                tf[10] = RadTensor{};
+                tf[10].data = &rig.L;
+                tf[10].dtype = RAD_U8;
+                tf[10].rank = 1;
+                tf[10].shape[0] = (int64_t)sizeof(RadW2Layer);
+                tf[10].stride[0] = 1;
                 RadArgs a{};
                 a.t = tf;
-                a.n_t = 10;
+                a.n_t = 11;
                 a.p = p.data();
                 a.n_p = n_p;
                 ++cases;
