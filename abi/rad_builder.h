@@ -72,6 +72,16 @@ static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     return 2 * head_dim + (dtype == RAD_I8 ? 4 : 0);
 }
 
+/* Elements of a token's row in one head of a paged group: the row the group's declaration gives,
+ * else the form above. A group may carry its own row (`RadKVGroupDecl::row_elems`) because one
+ * cache layout is not the K-then-V one -- Hy4-flash's rotated int8 latent, whose row is
+ * [L int8 codes][L/128 f32 scales][R rope columns as bf16] at L = 2 * head_dim - R (design
+ * note X-07, `--kv-cache-dtype i8`). The count is in elements of `dtype`, so an int8 row's is
+ * its bytes. */
+static inline int64_t rad_kv_group_row_elems(uint32_t dtype, int64_t head_dim, int64_t row_elems) {
+    return row_elems > 0 ? row_elems : rad_kv_row_elems(dtype, head_dim);
+}
+
 /* RadArchProbe::chain_pays. */
 enum {
     RAD_CHAIN_NONE   = 0,
@@ -327,9 +337,15 @@ static inline int rad_build_slot(const RadBuildCtx* c) { return c->slot_base + c
  * Flash-Next vector carries 47 of 48 rows). The steered range is not a separate field: a layer is
  * steered exactly when its `scales` entry is nonzero, so a plugin asks that and cannot disagree
  * with the loader. */
+enum {
+    RAD_CVEC_MODE_PROJECT = 0,
+    RAD_CVEC_MODE_ADD     = 1,
+    RAD_CVEC_MODE_CAST    = 2
+};
+
 typedef struct RadControlVector {
-    const float* dir;        /* device, [n_layers, rank, n_embd] f32, unit rows */
-    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */
+    const float* dir;        /* device, [n_layers, rank, n_embd] f32; unit rows for project, raw for add/cast */
+    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale (project) or user scale (add/cast); 0 = not steered */
     int64_t      n_embd;
     int64_t      n_layers;
     /* Directions per layer. `dir` holds layer l's direction k at ((l*rank)+k)*n_embd. 1 is the
@@ -338,12 +354,28 @@ typedef struct RadControlVector {
     int64_t      rank;
     /* 1: `dir` is per-stream: `rank` still counts the rows of a layer, and they form rank / hc
      * GROUPS of one direction per hyper-connection stream ([n_layers, rank/hc, hc, n_embd]), so
-     * stream s of group k is at ((l*rank) + k*hc + s)*n_embd and a kernel must project stream s
-     * against its own vector. 0:
+     * stream s of group k is at ((l*rank) + k*hc + s)*n_embd and a kernel must steer stream s
+     * with its own vector. 0:
      * one direction per group, applied to every stream (the pre-45 behaviour). The four streams of
      * this architecture carry the refusal signal differently (cosines 0.1-0.6), which is why the
      * published refusal vector is per-stream. Trailing and zero-defaulted. */
     int64_t      per_stream;
+    /* RAD_CVEC_MODE_PROJECT (0): h[s] -= scale * (h[s] . v_s) * v_s (`hc_project`).
+     * RAD_CVEC_MODE_ADD (1):     h[s] += scale * v_s (`hc_add`, raw unnormalised rows).
+     * RAD_CVEC_MODE_CAST (2):    sequence-latched conditional activation steering (`hc_cast_route` + `hc_cast_add`).
+     * Trailing and zero-defaulted. */
+    int64_t      mode;
+    /* CAST fields (non-null / nonzero only when mode == RAD_CVEC_MODE_CAST; trailing and zero-defaulted). */
+    const float*   cast_router;       /* device: packed [(1 + n_routes) * hc * n_embd + n_routes] f32 (mu, W, bias) */
+    const int32_t* cast_rmap;         /* device: [n_routes * 3] i32: (route, phase_bucket) -> expert_id or -1 */
+    int32_t*       cast_seq_route;    /* device (mutable): [cast_max_slots] i32 latched per sequence card */
+    int64_t        cast_router_layer; /* layer at which hc_cast_route latches seq_route on last prefill tok */
+    int64_t        cast_n_routes;     /* number of routes in router.w / route_map */
+    int64_t        cast_n_experts;    /* number of per-stream experts stored in direction.<l> */
+    int64_t        cast_think_after;  /* think token boundary between THINK_EARLY and THINK_LATE */
+    int64_t        cast_max_slots;    /* capacity of cast_seq_route (e.g. 256) */
+    float          cast_min_margin;   /* min (top1 - top2) router margin; below -> -1 (stock fallback) */
+    int32_t        _cast_pad;
 } RadControlVector;
 
 /* ================================================================== weights */
@@ -499,6 +531,20 @@ typedef struct RadKVGroupDecl {
     int64_t  head_dim;
     int64_t  state_dim[2];    /* RAD_KV_LINEAR: the per-head state geometry, e.g. {128,128} */
     int64_t  conv_width;      /* RAD_KV_CONV */
+    /* Appended in ABI 46. A paged group's row in one head, in elements of `dtype`, when the row
+     * is not the K-then-V layout rad_kv_row_elems gives (docs/OPS.md, "The KV cache operand").
+     * 0 -- the zero-initialised default -- keeps that layout, so every existing declaration
+     * reads the same as before. Nonzero must be at least rad_kv_row_elems(dtype, head_dim) and a
+     * multiple of 16 elements; the group's pool slot and its host mirror row are sized from it,
+     * and the attention op reads it as the cache operand's last extent. It is a count of elements
+     * of `dtype`, not of bytes: the two are the same only for the int8 cache this exists for, and a
+     * wider dtype is held to a multiple of 16 elements, which is more bytes than the 16-byte piece
+     * the readers actually need.
+     *
+     * Hy4-flash's rotated int8 latent is the case it exists for: a row of L int8 codes, the
+     * L/128 f32 block scales behind them and R rope columns as they are (bf16), so
+     * L + 4 * (L / 128) + 2 * R bytes at L = 2 * head_dim - R. */
+    int64_t  row_elems;
     /* Block size is not declared. It is taken from the resolved attention kernel's constraints at
      * declare, so the core needs no edit when a kernel changes (spec §7.2). Read it back with
      * rad_kv_block_size() after declaring the attention op that consumes this group. */

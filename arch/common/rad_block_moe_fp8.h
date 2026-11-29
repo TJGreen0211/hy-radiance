@@ -1940,8 +1940,10 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
      * plans in it, the quantised GEMMs read it), else null. Not on a pass the expert helper serves:
      * W2's sort takes no drop mask, so it would plan and compute the helper's experts too (and the
      * ranks keep no copy of some of them, E-01h). The helper already takes most of the misses W2
-     * copies. */
-    void* const w2p = !hmask && w2_pass && sfused && r0 == 0 && rows == T && !c.expert_bf16 && !w_gu.empty()
+     * copies. Only inside the routed GEMMs' decode band (rad_w2_in_band): above it they run every
+     * expert on both launches (issue #324). */
+    void* const w2p = !hmask && w2_pass && sfused && r0 == 0 && rows == T && !c.expert_bf16 &&
+                              !w_gu.empty() && rad_w2_in_band(rows * k, n_reg)
                           ? rad_expert_w2(c_, layer, w_gu.data(), n_reg, rows) : nullptr;
     const RadOperand w2o = w2p ? praw(w2p, RAD_U8, (int64_t)sizeof(RadW2Layer)) : RAD_NONE;
     if (sfused && w2p) {

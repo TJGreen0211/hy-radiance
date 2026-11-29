@@ -99,6 +99,18 @@ static const char* gs(const RadParam* p, int n_p, const char* k) {
  * The ABI's parser, so a dtype added to the ABI is understood here too. */
 static uint32_t dt_parse(const char* n) { return rad_dtype_parse(n); }
 
+/* A paged group's row in elements: the int8 latent row's own layout when the store names
+ * `rope_dim` (design note X-07: [L int8 codes][L/128 f32 scales][2R bytes of rope], at
+ * L = 2 * head_dim - R), else the generic row of `rad_kv_row_elems`. At the served geometry
+ * (head_dim 288, rope_dim 64) that is 512 + 16 + 128 = 656 elements, not the generic 580. */
+static int64_t ref_kv_row_elems(uint32_t dt, int64_t hd, int64_t R) {
+    if (dt == (uint32_t)RAD_I8 && R > 0) {
+        const int64_t L = 2 * hd - R;
+        if (L > 0 && L % 128 == 0) return L + 4 * (L / 128) + 2 * R;
+    }
+    return rad_kv_row_elems(dt, hd);
+}
+
 /* The activation dtype: `dtype`, else attention's `q_dtype` / `kv_dtype`, else bf16. Some ops
  * (e.g. `rope`) carry no dtype parameter, and an f32 fallback would make a bf16-only kernel fail on
  * dtype. A quantisation-scheme string ("w4a8", "fp8a8") also lands on bf16. */
@@ -467,6 +479,45 @@ int ref_hc_project_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     o.t((uint32_t) RAD_F32, { n });        /* v: one layer's unit direction */
     o.t((uint32_t) RAD_I32, { M });        /* on: 1 = this row takes the projection */
     return o.finish("hc_project", operand, out);
+}
+
+int ref_hc_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M    = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t hc   = gi(p, n_p, "hc", 0);
+    const int64_t vsep = gi(p, n_p, "vsep", 0);
+    Opd o;
+    o.t(D, { M, hc * n });                           /* h, in place */
+    if (vsep != 0) o.t((uint32_t) RAD_F32, { hc, n });
+    else           o.t((uint32_t) RAD_F32, { n });   /* v: one layer's additive direction */
+    o.t((uint32_t) RAD_I32, { M });                  /* on: nonzero = steer this row */
+    return o.finish("hc_add", operand, out);
+}
+
+int ref_hc_cast_route_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const int64_t nr = gi(p, n_p, "n_routes", 0), ms = gi(p, n_p, "max_slots", 0);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.t((uint32_t) RAD_F32, { (1 + nr) * hc * n + nr });
+    o.t((uint32_t) RAD_I32, { M });
+    o.t((uint32_t) RAD_I32, { ms });
+    return o.finish("hc_cast_route", operand, out);
+}
+
+int ref_hc_cast_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), hc = gi(p, n_p, "hc", 0);
+    const int64_t nr = gi(p, n_p, "n_routes", 0), ne = gi(p, n_p, "n_experts", 0);
+    const int64_t ms = gi(p, n_p, "max_slots", 0);
+    Opd o;
+    o.t(D, { M, hc * n });
+    o.t((uint32_t) RAD_F32, { ne * hc, n });
+    o.t((uint32_t) RAD_I32, { M });
+    o.t((uint32_t) RAD_I32, { ms });
+    o.t((uint32_t) RAD_I32, { nr * 3 });
+    return o.finish("hc_cast_add", operand, out);
 }
 
 int ref_mtp_enter_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -2111,7 +2162,7 @@ int ref_kv_store_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     o.t(D, { M, kvh, hd });                          /* v */
     /* A scatter destination: distinct (see the file header), over the whole cache in slots. */
     o.t_idx({ M }, nb * bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* slot_mapping */
-    o.t(KV, { nb, kvh, bs, rad_kv_row_elems(KV, hd) });   /* kv_cache, INOUT */
+    o.t(KV, { nb, kvh, bs, ref_kv_row_elems(KV, hd, gi(p, n_p, "rope_dim", 0)) });   /* kv_cache */
     return o.finish("kv_store", operand, out);
 }
 
@@ -2128,7 +2179,7 @@ int ref_kv_store_streamed_shape(const RadParam* p, int n_p, int operand, RadOpdD
     if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0 || M > bs) return RAD_E_UNSUPPORTED;
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_I8 : kv;
-    const int64_t rowe = rad_kv_row_elems(KV, hd);
+    const int64_t rowe = ref_kv_row_elems(KV, hd, gi(p, n_p, "rope_dim", 0));
     const int64_t row = kvh * bs * rowe * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
 
     Opd o;

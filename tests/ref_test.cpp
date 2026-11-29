@@ -1256,7 +1256,7 @@ TEST(plugin_surface) {
 TEST(op_vocabulary) {
     static const char* kOps[] = {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
-        "mtp_enter",
+        "hc_add", "hc_cast_route", "hc_cast_add", "mtp_enter",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         /* Hy4-flash: independent hyper-connections, sink attention, the compressed indexer, Engram. */
@@ -4060,6 +4060,92 @@ TEST(op_kv_store_int8_and_the_attention_that_reads_it) {
     CHECK_NEAR(out.at(0), 31.75f, 1e-3); CHECK_NEAR(out.at(1), 8.0f, 1e-3);
 }
 
+TEST(op_kv_store_int8_latent_row_is_sized_and_written_at_its_own_row) {
+    /* Design note X-07: with `rope_dim` the group's row is L + 4 * (L / 128) + 2 R at
+     * L = 2 * head_dim - R -- [L int8 codes][L / 128 f32 scales][R rope columns as bf16] -- not the
+     * generic int8 row of 2 head_dim + 4. The description is where every harness and every sizing
+     * site reads the row from, so it is checked at the served geometry (656 at head_dim 288,
+     * rope_dim 64) and at a small one it can be run. */
+    const RadKernelInfo* k = kern("kv_store");
+    REQUIRE(k != nullptr && k->opd_shape != nullptr);
+    const int64_t geoms[][2] = { { 72, 16 }, { 288, 64 } };
+    for (const int64_t(&g)[2] : geoms) {
+        const int64_t hd = g[0], R = g[1], L = 2 * hd - R;
+        A p;
+        p.i("M", 1).i("head_dim", hd).i("n_head_kv", 1).i("block_size", 4)
+         .s("kv_dtype", "i8").i("rope_dim", R);
+        const RadArgs* pr = p.get();
+        RadOpdDesc d{};
+        REQUIRE_EQ(k->opd_shape(pr->p, pr->n_p, 3, &d), RAD_OK);   /* kv_cache */
+        CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(d.shape[3], L + 4 * (L / 128) + 2 * R);
+    }
+
+    /* A row of ones. The block rotates to 128 at its first column and 0 everywhere else, so the
+     * codes are 127 then 0, the stored scale is 128 / 127 / sqrt(128), and the R rope columns are
+     * the bf16 they arrived as: the row X-07b's reader decodes. */
+    const int64_t hd = 72, R = 16, L = 128, row = 164;
+    T kk(RAD_BF16, { 1, 1, hd }), vv(RAD_BF16, { 1, 1, hd });
+    kk.f(std::vector<float>((size_t)hd, 1.0f));
+    vv.f(std::vector<float>((size_t)hd, 1.0f));
+    T sm(RAD_I32, { 1 }); sm.n({ 0 });
+    T kv(RAD_I8, { 3, 1, 4, row });
+    A a; a.t(kk).t(vv).t(sm).t(kv).i("M", 1).i("head_dim", hd).i("n_head_kv", 1)
+          .i("block_size", 4).s("kv_dtype", "i8").i("rope_dim", R);
+    CHECK_OK(run("kv_store", a));
+    CHECK_EQ(kv.at(0), 127.0f);
+    for (int64_t i = 1; i < L; ++i) CHECK_EQ(kv.at(i), 0.0f);
+    /* The scale: the row's four bytes after the codes. */
+    float sc = 0.0f;
+    std::memcpy(&sc, kv.mem.data() + L, sizeof sc);
+    CHECK_NEAR(sc, 0.08908432f, 1e-7);
+    /* The rope: 16 columns of bf16 1.0 (0x3f80), low byte first. */
+    for (int64_t i = 0; i < R; ++i) {
+        CHECK_EQ((int)kv.mem[(size_t)(L + 4 + 2 * i)], 0x80);
+        CHECK_EQ((int)kv.mem[(size_t)(L + 4 + 2 * i + 1)], 0x3f);
+    }
+    /* The blocks the token does not land in were never written. */
+    for (int64_t i = row; i < row * 4; ++i) CHECK_EQ((int)kv.mem[(size_t)i], 0);
+}
+
+TEST(op_kv_store_int8_latent_row_quantises_a_two_column_block) {
+    /* A block that is not constant, worked out by hand: the latent columns 0 and 1 are 1.0 and 0.5
+     * (k's first two columns; every other latent column is 0), so the block's rotated column i is
+     * x0 + (-1)^popcount(i & 1) x1 = 1.5 at even i and 0.5 at odd i. The absmax is 1.5, the step is
+     * 1.5 / 127, and the codes are 127 at even i (1.5 / (1.5 / 127) = 127) and 42 at odd i
+     * (0.5 / (1.5 / 127) = 42.33, nearest even 42). The stored scale is (1.5 / 127) / sqrt(128) =
+     * 0.0010439568, and the odd columns decode to 42 * scale = 0.496 of the rotated 0.5 -- an error
+     * of 0.00394 against a half step of 1.5 / 254 = 0.0059, which is the quantiser's own bound and
+     * not a rounding of it. */
+    const int64_t hd = 72, R = 16, L = 128, row = 164;
+    T kk(RAD_BF16, { 1, 1, hd }), vv(RAD_BF16, { 1, 1, hd });
+    std::vector<float> kv8((size_t)hd, 0.0f), vv8((size_t)hd, 0.0f), rope((size_t)R);
+    kv8[0] = 1.0f;
+    kv8[1] = 0.5f;
+    for (int64_t i = 0; i < R; ++i) rope[(size_t)i] = 0.25f * (float)(i + 1);   /* exact in bf16 */
+    for (int64_t i = 0; i < R; ++i) vv8[(size_t)(hd - R + i)] = rope[(size_t)i];
+    kk.f(kv8);
+    vv.f(vv8);
+    T sm(RAD_I32, { 1 }); sm.n({ 0 });
+    T kv(RAD_I8, { 3, 1, 4, row });
+    A a; a.t(kk).t(vv).t(sm).t(kv).i("M", 1).i("head_dim", hd).i("n_head_kv", 1)
+          .i("block_size", 4).s("kv_dtype", "i8").i("rope_dim", R);
+    CHECK_OK(run("kv_store", a));
+    for (int64_t i = 0; i < L; ++i) CHECK_EQ(kv.at(i), (i & 1) ? 42.0f : 127.0f);
+    float sc = 0.0f;
+    std::memcpy(&sc, kv.mem.data() + L, sizeof sc);
+    CHECK_NEAR(sc, 0.0010439568f, 1e-9);
+    /* The rope columns are the bf16 they arrived as: v's last R columns, 0.25, 0.5, ... */
+    for (int64_t i = 0; i < R; ++i) {
+        uint16_t got = 0, want = 0;
+        std::memcpy(&got, kv.mem.data() + L + 4 + 2 * i, sizeof got);
+        std::memcpy(&want, (const uint8_t*)vv.t.data + 2 * (size_t)(hd - R + i), sizeof want);
+        CHECK_EQ(got, want);
+    }
+    /* The other blocks hold nothing, and the two blocks the token does not land in are untouched. */
+    for (int64_t i = row; i < row * 4; ++i) CHECK_EQ((int)kv.mem[(size_t)i], 0);
+}
+
 /* The engine hands k and v a column slice, not a dense plane. Without de-interleaving, the KV
  * halves are declared over the fused qkv buffer, [tokens, kv_heads * head_dim] with the whole
  * projection's row stride. Deriving the stride from the shape puts every token after the first
@@ -6793,6 +6879,46 @@ TEST(hc_project_per_stream_table_projects_each_stream_against_its_own_row) {
     A c; c.t(h1).t(v).t(on).i("M", 1).i("n", 2).i("hc", 2).i("vsep", 1).d("scale", 1.0)
           .s("dtype", "f32");
     CHECK(run("hc_project", c) != RAD_OK);
+}
+
+/* hc_add adds scale * v_s to every stream of steered rows and leaves off rows bit-identical. */
+TEST(hc_add_adds_scaled_vector_per_stream_and_skips_off_rows) {
+    T h(RAD_F32, {2, 4}); h.f({ 1.0f, 2.0f, 3.0f, 4.0f, 10.0f, 20.0f, 30.0f, 40.0f });
+    T v(RAD_F32, {2});    v.f({ 0.5f, -2.0f });
+    T on(RAD_I32, {2});   on.n({ 1, 0 });
+    A a; a.t(h).t(v).t(on).i("M", 2).i("n", 2).i("hc", 2).i("vsep", 0).d("scale", -0.5)
+          .s("dtype", "f32");
+    CHECK_OK(run("hc_add", a));
+    /* Row 0: both streams get + (-0.5) * (0.5, -2.0) = (-0.25, +1.0). */
+    CHECK_NEAR(h.at(0), 0.75f, 1e-6);
+    CHECK_NEAR(h.at(1), 3.0f,  1e-6);
+    CHECK_NEAR(h.at(2), 2.75f, 1e-6);
+    CHECK_NEAR(h.at(3), 5.0f,  1e-6);
+    /* Row 1: switch is 0 -> untouched bit-for-bit. */
+    CHECK_EQ(h.at(4), 10.0f);
+    CHECK_EQ(h.at(5), 20.0f);
+    CHECK_EQ(h.at(6), 30.0f);
+    CHECK_EQ(h.at(7), 40.0f);
+}
+
+/* With `vsep` = n, hc_add reads stream s's own row from v[hc, n]; invalid vsep is refused. */
+TEST(hc_add_per_stream_table_adds_each_streams_own_row) {
+    T h(RAD_F32, {1, 4}); h.f({ 1.0f, 2.0f, 3.0f, 4.0f });
+    T v(RAD_F32, {2, 2}); v.f({ 10.0f, 20.0f, -1.0f, -2.0f });
+    T on(RAD_I32, {1});   on.n({ 1 });
+    A a; a.t(h).t(v).t(on).i("M", 1).i("n", 2).i("hc", 2).i("vsep", 2).d("scale", 0.5)
+          .s("dtype", "f32");
+    CHECK_OK(run("hc_add", a));
+    CHECK_NEAR(h.at(0), 6.0f,  1e-6);
+    CHECK_NEAR(h.at(1), 12.0f, 1e-6);
+    CHECK_NEAR(h.at(2), 2.5f,  1e-6);
+    CHECK_NEAR(h.at(3), 3.0f,  1e-6);
+
+    /* Invalid vsep is refused. */
+    T h1(RAD_F32, {1, 4}); h1.f({ 1.0f, 2.0f, 3.0f, 4.0f });
+    A bad; bad.t(h1).t(v).t(on).i("M", 1).i("n", 2).i("hc", 2).i("vsep", 1).d("scale", 0.5)
+              .s("dtype", "f32");
+    CHECK(run("hc_add", bad) != RAD_OK);
 }
 
 /* With `group`, hc_read also emits x as block-scaled fp8 taken over the stored (narrowed) x: byte
@@ -10628,6 +10754,9 @@ std::vector<Geo> geometries() {
                              .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_write", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
         G("hc_project", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_route", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("max_slots", 4).d("min_margin", 0.0).s("dtype", "f32")),
+        G("hc_cast_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).d("scale", 1.0).s("dtype", "f32")),
         G("mtp_enter", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("grid_embed", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
         G("grid_embed_pad", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),

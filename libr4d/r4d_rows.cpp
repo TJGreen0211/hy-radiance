@@ -599,6 +599,22 @@ static const RadOperandSpec oHcProject[] = {
 static const RadConstraint cHcProject[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
+static const RadParamSpec pHcCastRoute[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
+    P_F64("min_margin"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcCastRoute[] = {
+    { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "seq_route", RAD_OPD_OUT, 0 },
+};
+static const RadParamSpec pHcCastAdd[] = {
+    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"), P_INT("max_slots"),
+    P_F64("scale"), P_STR("dtype"),
+};
+static const RadOperandSpec oHcCastAdd[] = {
+    { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
+    { "seq_route", RAD_OPD_IN, 0 }, { "rmap", RAD_OPD_IN, 0 },
+};
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
  * consumer wants bf16. Both default on, as every trunk connection uses both. */
@@ -2577,6 +2593,10 @@ static const RadParamSpec pKvStore[] = {
      * be derived from the tokens written. */
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    /* The int8 latent row (design note X-07): the row's rotary columns, so the row is
+     * L + 4 * (L / 128) + 2 * R at L = 2 * head_dim - R. Absent -- the generic int8 cache.
+     * Unused at bf16, fp8 and f32. */
+    P_INTO("rope_dim"),
 };
 static const RadOperandSpec oKvStore[] = {
     { "k",            RAD_OPD_IN,    0 },
@@ -2594,6 +2614,7 @@ static const RadParamSpec pKvStoreStreamed[] = {
     { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    P_INTO("rope_dim"),      /* as kv_store's: the int8 latent row's rotary columns (X-07) */
 };
 static const RadOperandSpec oKvStoreStreamed[] = {
     { "k",            RAD_OPD_IN,    0 },
@@ -4036,6 +4057,19 @@ static const RadOpSchema kSchemas[] = {
            "0, or a per-stream table [hc, n] when `vsep` is n -- and scale its stored norm. A row "
            "whose flag is 0 is neither read nor written, so an unprojected request's stream is the "
            "stock model's."),
+    SCHEMA("hc_add", pHcProject, oHcProject,
+           "additive control vector (`mode: \"add\"`): for each of the hc streams of a row whose "
+           "`on` flag is nonzero, h[s] += scale * v_s, v_s that layer's unnormalised f32 direction "
+           "for stream s -- one vector for every stream when `vsep` is 0, or a per-stream table "
+           "[hc, n] when `vsep` is n -- and scale a finite non-zero multiplier. A row whose flag "
+           "is 0 is neither read nor written, so an unsteered request's stream is the stock "
+           "model's."),
+    SCHEMA("hc_cast_route", pHcCastRoute, oHcCastRoute,
+           "sequence-latched CAST activation router: computes centered-normalized linear scores "
+           "on last prefill tokens ((on[r]&0xF)==1) and latches argmax into seq_route[slot]."),
+    SCHEMA("hc_cast_add", pHcCastAdd, oHcCastAdd,
+           "sequence-latched CAST additive steering: adds the expert vector selected by "
+           "rmap[seq_route[slot]*3 + (phase-2)] for each hc stream."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -7698,15 +7732,19 @@ static const RadKernelInfo kKernels[] = {
   r4d_shape_kv_store },
 
 { "kv_store_i8", "kv_store", "attn",
-  "scatter k and v into a paged int8 cache, one workgroup a token and head",
+  "scatter k and v into a paged int8 cache, one workgroup a token and head -- or, at `rope_dim`, "
+  "into Hy4-flash's rotated latent row (X-07: [L codes][L/128 f32 scales][R rope columns], one row "
+  "a workgroup, one KV head)",
   "cache exactly [n_blocks, kv_heads, block_size, 2*head_dim+4]; head_dim a multiple of 4, at most "
-  "1024; a negative or out-of-range slot stores nothing",
-  "bf16 k / v, int8 K and V with one f16 scale each per token and head (the head's absmax / 127), "
-  "i32 slot mapping",
+  "1024; a negative or out-of-range slot stores nothing; at `rope_dim` the cache is "
+  "[n_blocks, 1, block_size, L + 4*(L/128) + 2*R] at L = 2*head_dim - R",
+  "bf16 k / v, int8 K and V with one f16 scale each per token and head (the head's absmax / 127) "
+  "-- or the latent row: the rotation of a block of 128 latent columns, a f32 scale a block and "
+  "the rope columns as they arrive -- i32 slot mapping",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cKvStoreI8), NOTUNE,
   nullptr, nullptr, r4d_rad_kv_store_i8, nullptr, nullptr, nullptr,
-  nullptr },
+  r4d_shape_kv_store },
 
 /* The store of a streamed KV group: the host mirror always, the ring slot when resident. One
  * workgroup a token, two destinations; the mirror's row pitch is the block's, so a token's bytes
@@ -7724,12 +7762,13 @@ static const RadKernelInfo kKernels[] = {
 { "kv_store_streamed_i8", "kv_store_streamed", "attn",
   "scatter k and v into the host mirror always and into the ring slot the residency map names",
   "cache exactly [slots, kv_heads, block_size, 2*head_dim+4], mirror [blocks, the same row pitch]; "
-  "head_dim a multiple of 4, at most 1024; a negative slot stores nothing",
+  "head_dim a multiple of 4, at most 1024; a negative slot stores nothing -- or, at `rope_dim`, the "
+  "latent row of kv_store_i8 in both planes",
   "bf16 k / v, int8 mirror and ring (kv_store_i8's bytes), i32 slot mapping and residency map",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cKvStoreStreamedI8), NOTUNE,
   nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
-  nullptr },
+  r4d_shape_kv_store_streamed },
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
@@ -9155,6 +9194,33 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, r4d_rad_hc_project, nullptr, nullptr, nullptr,
   r4d_shape_hc_project },
+
+{ "hc_add_bf16", "hc_add", "norm",
+  "additive control vector: h[s] += scale * v_s where the row's flag is on",
+  "any M, any n, hc 2..8",
+  "bf16 stream, f32 direction, i32 switch",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHcProject), NOTUNE,
+  nullptr, nullptr, r4d_rad_hc_add, nullptr, nullptr, nullptr,
+  r4d_shape_hc_add },
+
+{ "hc_cast_route_bf16", "hc_cast_route", "norm",
+  "CAST activation router: latches sequence route on last prefill token",
+  "any M, any n, hc 2..8",
+  "bf16 stream, f32 router table, i32 switch, i32 seq_route",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHcProject), NOTUNE,
+  nullptr, nullptr, r4d_rad_hc_cast_route, nullptr, nullptr, nullptr,
+  r4d_shape_hc_cast_route },
+
+{ "hc_cast_add_bf16", "hc_cast_add", "norm",
+  "CAST additive steering: applies routed expert per-stream direction",
+  "any M, any n, hc 2..8",
+  "bf16 stream, f32 expert table, i32 switch, i32 seq_route, i32 rmap",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cHcProject), NOTUNE,
+  nullptr, nullptr, r4d_rad_hc_cast_add, nullptr, nullptr, nullptr,
+  r4d_shape_hc_cast_add },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

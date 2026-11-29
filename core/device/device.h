@@ -50,10 +50,6 @@ extern "C" void rad_dev_host_wrote(void);
  * backend issues a chained launch that has lost its barrier bit without the packet processor's
  * acquire as well (aql.cpp, "the acquire of a chained launch"). */
 extern "C" int  rad_dev_chain_enabled(void);
-/* VRAM the runtime keeps resident as queue scratch on `props`' card once a kernel with a private
- * segment has run (0 on the host backend and on unified memory). Charged to the VRAM budget with
- * the hardware queues. */
-extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* props);
 extern "C" int  rad_dev_chain_unfenced(void);
 extern "C" void rad_dev_chain_infer(int pays);
 
@@ -233,6 +229,25 @@ extern "C" int64_t rad_gate_room(RadStream s);
 
 namespace rad {
 
+
+/* The queue scratch this card will keep for a plan that loads the modules registered so far: the
+ * heaviest private_segment_fixed_size among the kernels those code objects describe, through
+ * queue_scratch_bytes() -- one wave a CU, once per queue the plan opens. There is no deployment knob: the item asks
+ * for the metadata charge, so the metadata is the charge. A module loads whole at its first kernel,
+ * so every kernel of it is one the program can launch: `declared` counts the ones with a private
+ * segment, `total` every kernel the code objects describe, and `kernel` names the heaviest.
+ * `metadata` is false when the backend could not read code objects and the flat n_cu * 5 MiB bound
+ * stands (the receipt says which). 0 on the host backend and on unified memory. Charged to the VRAM
+ * budget beside the hardware queues. (M-09) */
+struct RadQueueScratch {
+    int64_t     bytes = 0;
+    uint32_t    largest_private = 0;   /* bytes, the heaviest private_segment_fixed_size */
+    int         declared = 0;          /* kernels in the code objects that declare one */
+    int         total = 0;             /* kernels the code objects describe */
+    bool        metadata = false;      /* the charge came from the code objects */
+    std::string kernel;                /* the kernel that carries `largest_private` */
+};
+RadQueueScratch rad_dev_resident_scratch_bytes(const RadDeviceProps* props, int n_queues);
 /* A recorded pass, owned by the backend that recorded it. See DeviceBackend::tape_begin. */
 typedef void* RadTape;
 
@@ -464,9 +479,25 @@ struct DeviceBackend {
 
     /* ---- see rad_stream_wait_value. Null on a backend without queue-level value waits. */
     int (*wait_value)(RadStream s, const void* addr, uint64_t value, uint64_t mask, int cond);
-    /* rad_dev_acquire_next; null where the backend has no caches of its own. Last: the host
-     * backend's table is positional. */
+
+    /* `pass_stamp(1)` / `pass_stamp(0)` bracket one live-issued pass on the calling thread, so
+     * RADIANCE_AQL_STAMP can time its dispatches as it times a played one. Null on a backend
+     * without stamps; a no-op while the switch is off. */
+    void    (*pass_stamp)(int on);
+
+    /* rad_dev_acquire_next; null where the backend has no caches of its own. The host backend's
+     * positional table ends before these slots, so each reads null there. */
     void    (*acquire_next)(void);
+
+    /* ---- the largest private_segment_fixed_size among the kernels the registered code objects
+     * describe, read from their metadata alone: no module is loaded and no kernel runs, so this
+     * answers at the plan, before any dispatch. `*declared` counts the kernels that declare one,
+     * `*total` every kernel described, `*name` the heaviest ("" when none has a private segment).
+     * RAD_E_UNSUPPORTED on a backend that does not read code-object metadata. Appended last: a
+     * host backend's positional table stays valid and this reads null there. The charge built from
+     * it is queue_scratch_card_bytes() in core/device/queue_scratch.h. (M-09) */
+    int (*kernel_scratch_max)(int device, uint32_t* largest_private, int* declared, int* total,
+                              std::string* name);
 };
 
 
@@ -484,6 +515,7 @@ int     tape_diff(RadTape a, RadTape b, std::string* why);
 void    tape_destroy(RadTape t);
 int     tape_record(RadTape t, int i, int* kind, uint32_t* queue);
 int     tape_set_overlap(RadTape t, int i, bool on);
+void    pass_stamp(bool on);
 
 /* The current backend's DeviceBackend::peer_access. */
 int     dev_peer_access(int self, int peer);

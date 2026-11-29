@@ -16,9 +16,11 @@
 #include "mem/kvtier.h"
 #include "mem/pcstore.h"
 #include "device/device.h"
+#include "device/queue_scratch.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
 #include "sched/mem_iface.h"
+#include "engine_priv.h"           /* pcache_page_in_request */
 #include "rad_internal.h"
 
 /* Only FakeKV: this binary runs on the real device layer. */
@@ -719,6 +721,231 @@ TEST(resident_queue_scratch_is_charged_with_the_hardware_queues) {
     CHECK_EQ(want1 - want0, 160LL << 20);
 }
 
+/* M-09: the rule the charge rests on -- largest segment, not the sum over kernels -- and the
+ * one-wave floor that turns it into bytes. Both are pure, so both are checked without a card. */
+TEST(queue_scratch_scan_takes_the_largest_segment_not_the_sum) {
+    ScratchScan s;
+    queue_scratch_take(&s, "hyv4flash_dfly2_coupled_verify.kd", 18256);
+    queue_scratch_take(&s, "step_advance.kd", 4096);
+    queue_scratch_take(&s, "attn_dense.kd", 0);
+    CHECK_EQ(s.total, 3);
+    CHECK_EQ(s.declared, 2);
+    CHECK_EQ(s.largest, 18256u);
+    CHECK_EQ(s.kernel, std::string("hyv4flash_dfly2_coupled_verify"));
+
+    /* a heavier kernel later replaces both, and equal sizes keep the first name */
+    queue_scratch_take(&s, "spiller.kd", 32768);
+    queue_scratch_take(&s, "tie.kd", 32768);
+    CHECK_EQ(s.largest, 32768u);
+    CHECK_EQ(s.kernel, std::string("spiller"));
+    CHECK_EQ(s.total, 5);
+    CHECK_EQ(s.declared, 4);
+}
+
+TEST(queue_scratch_bytes_is_one_wave_a_cu) {
+    /* nothing declares a segment: no charge */
+    CHECK_EQ(queue_scratch_bytes(0, 96, 64), 0);
+    /* 18,256 B rounds to the 16 B ROCr alignment (1024 / 64 lanes), one wave a CU, 96 CUs */
+    const int64_t one_wave = queue_scratch_bytes(18256, 96, 64);
+    CHECK_EQ(one_wave, (int64_t)18256 * 64 * 96);
+    /* an odd lane count takes the alignment to 1 rather than dividing by zero */
+    CHECK_EQ(queue_scratch_bytes(18256, 8, 0), (int64_t)18256 * 1 * 8);
+    /* a card with no CUs charges nothing */
+    CHECK_EQ(queue_scratch_bytes(18256, 0, 64), 0);
+}
+
+/* M-09 review: the runtime holds a queue's scratch per queue, so the charge is the per-queue figure
+ * once per queue the plan opens. */
+TEST(queue_scratch_card_charge_is_per_queue) {
+    const int64_t one = queue_scratch_bytes(18256, 96, 64);
+    CHECK_EQ(queue_scratch_card_bytes(18256, 96, 64, 1), one);
+    CHECK_EQ(queue_scratch_card_bytes(18256, 96, 64, 3), 3 * one);
+    /* a plan with no queues charges one rather than zero */
+    CHECK_EQ(queue_scratch_card_bytes(18256, 96, 64, 0), one);
+    /* and nothing declared still charges nothing, however many queues */
+    CHECK_EQ(queue_scratch_card_bytes(0, 96, 64, 3), 0);
+}
+
+/* The fallback the review of #278 asked to see tested: a backend that cannot read code objects
+ * keeps the flat 5 MiB a CU bound, and the receipt says which answer it is showing. */
+TEST(queue_scratch_flat_bound_is_five_mib_a_cu_and_zero_for_no_card) {
+    CHECK_EQ(queue_scratch_flat_bytes(0), 0);
+    CHECK_EQ(queue_scratch_flat_bytes(-3), 0);
+    CHECK_EQ(queue_scratch_flat_bytes(32), (int64_t)32 * (5LL << 20));
+    CHECK_EQ(queue_scratch_flat_bytes(96), (int64_t)96 * (5LL << 20));
+}
+
+/* M-09 review: the backend selection in rad_dev_resident_scratch_bytes. A host or unified device
+ * charges nothing; a backend that cannot answer for the device -- a stub backend, or a device id it
+ * does not know, which is the same answer from this side -- keeps the flat bound, labelled as such.
+ * Card-less: the fallback is reached through the device id, not through a missing card. */
+TEST(queue_scratch_backend_selection_flats_a_backend_without_metadata) {
+    RadDeviceProps host_props{};
+    host_props.device_id = 0;
+    host_props.n_cu = 96;
+    host_props.warp_size = 64;
+    host_props.is_host_backend = 1;
+    const RadQueueScratch host = rad_dev_resident_scratch_bytes(&host_props, 1);
+    CHECK_EQ(host.bytes, 0);
+    CHECK(!host.metadata);
+    CHECK_EQ(host.largest_private, 0u);
+
+    RadDeviceProps unified_props{};
+    unified_props.device_id = 0;
+    unified_props.n_cu = 96;
+    unified_props.warp_size = 64;
+    unified_props.unified = 1;
+    const RadQueueScratch unified = rad_dev_resident_scratch_bytes(&unified_props, 1);
+    CHECK_EQ(unified.bytes, 0);
+    CHECK(!unified.metadata);
+
+    RadDeviceProps stub_props{};
+    stub_props.device_id = -1;
+    stub_props.n_cu = 96;
+    stub_props.warp_size = 64;
+    const RadQueueScratch stub = rad_dev_resident_scratch_bytes(&stub_props, 3);
+    CHECK_EQ(stub.bytes, queue_scratch_flat_bytes(96));
+    CHECK(!stub.metadata);
+    CHECK_EQ(stub.largest_private, 0u);
+    CHECK_EQ(stub.declared, 0);
+    CHECK_EQ(stub.total, 0);
+    CHECK_EQ(stub.kernel, std::string());
+
+    CHECK_EQ(rad_dev_resident_scratch_bytes(nullptr, 3).bytes, 0);
+}
+
+TEST(queue_scratch_resolve_drives_both_metadata_branches) {
+    /* Both metadata branches of rad_dev_resident_scratch_bytes now live in this pure helper, so a
+     * card-less test reaches them: the backend vtable cannot be swapped, but its read result -- rc
+     * plus the four scan outputs -- is the helper's argument. */
+    const char* name = "hyv4flash_dfly2_coupled_verify";
+
+    /* total==0: the backend read the code objects but none was registered at the plan. Hold the
+     * flat bound, keep metadata=true so the receipt names this case, and carry no kernel. */
+    const ScratchCharge noobj = queue_scratch_resolve(0, 0, 0, 0, "", 96, 64, 3);
+    CHECK(noobj.metadata);
+    CHECK_EQ(noobj.bytes, queue_scratch_flat_bytes(96));
+    CHECK_EQ(noobj.total, 0);
+    CHECK_EQ(noobj.declared, 0);
+    CHECK_EQ(noobj.largest_private, 0u);
+    CHECK_EQ(noobj.kernel, std::string());
+
+    /* total>0: the largest private segment, charged once per queue, with the kernel named. */
+    const ScratchCharge meta = queue_scratch_resolve(0, 18256, 2, 40, name, 96, 64, 3);
+    CHECK(meta.metadata);
+    CHECK_EQ(meta.bytes, queue_scratch_card_bytes(18256, 96, 64, 3));
+    CHECK_EQ(meta.total, 40);
+    CHECK_EQ(meta.declared, 2);
+    CHECK_EQ(meta.largest_private, 18256u);
+    CHECK_EQ(meta.kernel, std::string(name));
+
+    /* rc<0: the backend cannot read code objects -- the flat bound, metadata=false. */
+    const ScratchCharge flat = queue_scratch_resolve(RAD_E_UNSUPPORTED, 0, 0, 0, "", 96, 64, 3);
+    CHECK(!flat.metadata);
+    CHECK_EQ(flat.bytes, queue_scratch_flat_bytes(96));
+    CHECK_EQ(flat.largest_private, 0u);
+    CHECK_EQ(flat.kernel, std::string());
+}
+
+TEST(the_queue_scratch_receipt_names_which_answer_it_shows) {
+    /* Feed the receipt from the resolver's output, mapped into VramFacts exactly as
+     * engine_bringup.cpp does, so the test covers the real path from a backend read to its label
+     * rather than a hand-made tuple. */
+    auto report = [](const ScratchCharge& q) {
+        Config c = small_config();
+        c.vram_weights_mib = 0;
+        c.vram_kv_mib      = 0;
+        c.gpu_headroom_mib = 96;
+        VramFacts f{};
+        f.capacity    = 32LL << 30;
+        f.free        = f.capacity - (512LL << 20);
+        f.statics     = 2LL << 30;
+        f.experts     = 200LL << 30;
+        f.kv_ceiling  = 100LL << 30;
+        f.n_queues    = 2; f.queue_bytes = 33LL << 20;
+        f.queue_scratch    = q.bytes;
+        f.scratch_metadata = q.metadata;
+        f.scratch_plan     = q.total;
+        f.scratch_kernels  = q.declared;
+        f.scratch_private  = q.largest_private;
+        f.scratch_kernel   = q.kernel;
+        VramBudget b;
+        CHECK_OK(vram_budget_resolve(c, { f }, &b));
+        return b.report;
+    };
+    /* no code object registered yet: the real total==0 path from the resolver returns
+     * metadata=true with the flat bound held, so the receipt names that case, not claim the
+     * backend cannot read code objects. */
+    const std::string noobj = report(queue_scratch_resolve(0, 0, 0, 0, "", 96, 64, 3));
+    CHECK(noobj.find("no code object registered yet") != std::string::npos);
+    CHECK(noobj.find("flat") != std::string::npos);
+    CHECK(noobj.find("does not read code objects") == std::string::npos);
+    /* metadata, nothing declares a segment: total>0 with no private segment */
+    CHECK(report(queue_scratch_resolve(0, 0, 0, 12, "", 96, 64, 3)).find("none of the 12 kernels") != std::string::npos);
+    /* the flat bound: rc<0, the backend does not read code objects */
+    const std::string flat = report(queue_scratch_resolve(RAD_E_UNSUPPORTED, 0, 0, 0, "", 96, 64, 3));
+    CHECK(flat.find("the flat 5 MiB a CU bound") != std::string::npos);
+    CHECK(flat.find("does not read code objects") != std::string::npos);
+    /* metadata with a segment: the heaviest kernel is named */
+    const std::string meta = report(queue_scratch_resolve(0, 18256, 3, 40, "hyv4flash_dfly2_coupled_verify", 96, 64, 3));
+    CHECK(meta.find("hyv4flash_dfly2_coupled_verify") != std::string::npos);
+    CHECK(meta.find("3 of the 40 kernels") != std::string::npos);
+}
+
+
+/* The queue scratch is the plan's heaviest private segment once per queue, and 0 when nothing the
+ * plan launches declares one -- the answer the flat 5 MiB a CU never asked the kernels for. The
+ * heaviest segment any library here declares is 18,256 B (spechub's couple_verify_wide), so at a
+ * wave of 32 lanes on 64 CUs the charge is 18,272 * 32 * 64 = 37,421,056 B, against the 160 MiB
+ * the flat bound charged for every plan. */
+TEST(queue_scratch_is_charged_from_the_kernels_private_segments) {
+    CHECK_EQ(queue_scratch_align(32), 32u);
+    CHECK_EQ(queue_scratch_align(64), 16u);
+    CHECK_EQ(queue_scratch_align(1), 1024u);
+    CHECK_EQ(queue_scratch_align(0), 1u);              /* never a divide by zero */
+
+    CHECK_EQ(queue_scratch_bytes(0, 64, 32), 0);    /* no private segment: nothing resident */
+    CHECK_EQ(queue_scratch_bytes(44, 64, 32), 64LL * 32 * 64);   /* 44 -> 64, one wave a CU */
+    CHECK_EQ(queue_scratch_bytes(18256, 64, 32), 18272LL * 32 * 64);
+    CHECK_EQ(queue_scratch_bytes(18256, 0, 32), 0);
+
+    /* The receipt names what set it, so a lane reads the charge off the plan's own block. */
+    Config c = small_config();
+    c.vram_weights_mib = 0;
+    c.vram_kv_mib      = 0;
+    c.gpu_headroom_mib = 96;
+    VramFacts f{};
+    f.capacity = 32LL << 30;
+    f.free     = f.capacity - (512LL << 20);
+    f.arena    = 144LL << 20;
+    f.statics  = 2LL << 30;
+    f.experts  = 200LL << 30;
+    f.kv_ceiling = 100LL << 30;
+    f.n_queues = 2; f.queue_bytes = 33LL << 20;
+    f.queue_scratch    = queue_scratch_bytes(18256, 64, 32);
+    f.scratch_private  = 18256;
+    f.scratch_kernels  = 1;
+    f.scratch_plan     = 47;
+    f.scratch_metadata = true;
+    f.scratch_kernel   = "couple_verify_wide";
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK_EQ(b.queues, (66LL << 20) + f.queue_scratch);
+    CHECK_EQ(b.queue_scratch, f.queue_scratch);
+    CHECK(b.report.find("queue scratch") != std::string::npos);
+    CHECK(b.report.find("1 of the 47 kernels the code objects describe") != std::string::npos);
+    CHECK(b.report.find("18256 B (couple_verify_wide)") != std::string::npos);
+
+    /* A plan that declares none says that too, rather than looking like a missing term. */
+    VramFacts g = f;
+    g.queue_scratch = 0; g.scratch_private = 0; g.scratch_kernels = 0;
+    Config c2 = c;
+    VramBudget b2;
+    CHECK_OK(vram_budget_resolve(c2, { g }, &b2));
+    CHECK_EQ(b2.queues, 66LL << 20);
+    CHECK(b2.report.find("none of the 47 kernels the code objects describe declares a private segment") != std::string::npos);
+}
+
 /* What of "already held" is device code: the code objects resident on the card, each one loaded
  * whole from its module at its kernel's first launch. M-14 measures it, because libr4d carries the
  * integer-expert forms a given quantization never launches and each of them still loads whole. It
@@ -838,6 +1065,35 @@ TEST(kv_configure_reports_and_sizes) {
      * alignment padding, which a carve of every remaining byte would overrun. The four snapshots
      * live in host memory and cost the pool nothing. */
     CHECK_EQ(full->n_blocks, ((1ll << 20) - 8 * 16384 - RAD_ALIGN_UNIT) / 2048);
+}
+
+/* X-07: a group whose page the builder did not size (`bytes_per_block` 0, as a group declared with
+ * no consumer has) is sized here from the declaration, and that path reads the row the group
+ * declares too: the int8 latent row's 656 bytes, not the generic int8 row's 580. The two differ by
+ * one head's 76 missing bytes a token, which no assertion elsewhere would see: the carve would
+ * simply allocate a smaller page than the store writes. */
+TEST(kv_sizes_a_group_from_its_declared_row_when_no_consumer_sized_it) {
+    std::vector<KVGroupInfo> groups;
+    groups.push_back(null_group());
+    {
+        KVGroupInfo k;
+        k.name = "latent";
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_I8;
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = 288;
+        k.decl.row_elems = 656;
+        k.block_size = 16;
+        k.layers = { 0, 1 };
+        groups.push_back(k);          /* page = 2 layers * 16 tokens * 656 B = 20992 B */
+    }
+    Fixture f;
+    REQUIRE_EQ(f.build_groups(groups), 0);
+    const KVGroupPlan* p = f.kv.plan(1);
+    REQUIRE(p != nullptr);
+    CHECK_EQ(p->block_size, 16ll);
+    CHECK_EQ(p->bytes_per_block, (int64_t)(2 * 16 * 656));
+    CHECK_EQ(p->layer_bytes_per_block(), (int64_t)(16 * 656));
 }
 
 TEST(kv_ranks_with_unequal_pools_carve_the_least_ranks_blocks_under_a_cap) {
@@ -1134,6 +1390,63 @@ TEST(a_streamed_group_is_refused_at_carve_without_its_host_copy) {
         f.kv.set_stream_map(G_FULL, m);
         CHECK_EQ(f.kv.carve(f.pools.kv()), RAD_E_INVAL);
     }
+}
+
+/* ================================= a Hy4-shaped ring against one verify step's claims (X-05a)
+ * Design X-05 §5.2's second gap, on the engine's side. `Engine::stream_report` prints `largest
+ * launch claims` over a comment that says a value above `max_seqs x sel_pitch` means the derivation
+ * is wrong (core/engine.cpp). That bound holds only with no drafter: a verify pass is 1 + n_spec rows
+ * a sequence and every row brings its own selection, so one launch claims `max_seqs x (1 + n_spec) x
+ * sel_pitch` -- the product kvstream_ceiling_blocks prices the ring with (core/kvstream/plan.cpp) and
+ * the product the plugin states as `kv_resolve`'s `slots` (arch/common/rad_arch.h:1254, held by
+ * arch_test's the_declared_slot_ceiling_covers_a_ring_raised_to_one_decode_step). A ring under it is
+ * not merely slow: a selection the ring cannot hold latches ctl[3] and fails the request
+ * (docs/KV-STREAMING.md §3.4), so the two products have to be tied by a test rather than by two files
+ * agreeing. That a Hy4-shaped verify step really plans n x (1 + n_spec) rows is sched_test's
+ * a_hy4_shaped_decode_step_claims_n_times_one_plus_n_spec_rows_of_the_pitch. The geometry is
+ * Hy4-flash's as declared: `sel_pitch` is `ix_group_topk` = 512
+ * (arch/hyv4flash/hyv4flash.cpp:260 -> hyv4flash_attn.h:484), the streamed latent's page is 4 tokens
+ * = 4,608 B a layer over the twelve bound layers (design X-05 §2), and DFly2's depth served is 5. */
+TEST(a_hy4_shaped_ring_is_raised_to_exactly_one_verify_step_s_claims) {
+    constexpr int64_t kSelPitch = 512, kBlockTok = 4, kLayerBytes = 4608;
+    constexpr int64_t kTokenBytes = kLayerBytes * 12 / kBlockTok;   /* 13,824 B a token */
+    const int n = 4, n_spec = 5;                    /* N4 at DFly2's depth: design §3.1's ledger */
+
+    Config c = small_config();
+    c.max_seqs = n;
+    c.n_spec = n_spec;
+    c.max_ctx = 60000;                              /* the D60K the design's ledger is priced at */
+    c.kv_resident = kStreamFloorTokens;             /* under one step's selection: the floor */
+
+    /* The ceiling is exactly that product, and with no drafter exactly the bound the report's
+     * comment states. */
+    CHECK_EQ(kvstream_ceiling_blocks(c, kSelPitch), (int64_t)n * (1 + n_spec) * kSelPitch);
+    Config plain = c;
+    plain.n_spec = 0;
+    CHECK_EQ(kvstream_ceiling_blocks(plain, kSelPitch), (int64_t)n * kSelPitch);
+
+    /* `--kv-resident` at the floor asks for 8,192 blocks of 4 tokens -- under the 12,288 one verify
+     * step can name -- so the ring is raised, by the step bound and not by the floor, to exactly the
+     * launch's claims. Nothing above it is added: the ring is the ceiling and nothing else. */
+    KVStreamRing ring;
+    kvstream_ring(c, c.max_ctx, kBlockTok, kSelPitch, &ring);
+    CHECK_EQ(ring.floor_blocks, kStreamFloorTokens / kBlockTok);
+    CHECK(ring.by_union);
+    CHECK_EQ(ring.raised_blocks, kvstream_ceiling_blocks(c, kSelPitch));
+    CHECK_EQ(ring.ring_blocks, (int64_t)n * (1 + n_spec) * kSelPitch);
+    CHECK(ring.streams());                          /* the context names four times as many */
+    CHECK_EQ(ring.ctx_blocks, (int64_t)n * (c.max_ctx / kBlockTok));
+    /* Design §3.1's ledger for N4 at DFly2's depth: 49,152 tokens of latent, 648 MiB of pages. */
+    CHECK_EQ(ring.ring_blocks * kBlockTok, (int64_t)49152);
+    CHECK_EQ(ring.ring_blocks * kBlockTok * kTokenBytes, (int64_t)648 << 20);
+
+    /* With the drafter off the step bound (2,048 blocks) falls under the floor, so the floor is what
+     * leaves the ring at 8,192 and `by_union` says the raise was not the step's. */
+    KVStreamRing ring0;
+    kvstream_ring(plain, plain.max_ctx, kBlockTok, kSelPitch, &ring0);
+    CHECK(!ring0.by_union);
+    CHECK_EQ(ring0.ring_blocks, ring0.floor_blocks);
+    CHECK(ring0.ring_blocks > kvstream_ceiling_blocks(plain, kSelPitch));
 }
 
 TEST(a_streamed_group_addresses_its_context_but_backs_only_the_resident_window) {
@@ -7663,6 +7976,110 @@ TEST(the_bindings_keys_carry_the_requests_adapter_load) {
     CHECK_EQ(b.lookup(via(turn(11, next, {}), 5), nullptr, nullptr).n_attn_tokens, 0);
 }
 
+/* --prefix-resume exact (#236): a prefill writes a token's KV beside the rest of its chunk, so a
+ * block is a cold run's only where it was computed in the same chunk. The binding keys every block
+ * with its cold chunk (exact_keys); the fixture's interval is 64 and its block 16, and the grid
+ * below is a span of 2: chunks [0, 64), [64, 192), [192, 320), ... */
+static ExactKeys exact_grid(int64_t span_min = -1) {
+    ExactKeys x;
+    x.grid = 128;
+    x.origin = 64;
+    x.span_min = span_min;
+    return x;
+}
+
+/* Two conversations open with the same 20 tokens (a chat template's head) and differ after. Each
+ * computed those tokens in a chunk with its own rows, so each next turn resumes on its own chain:
+ * without the chunk keys, the second conversation's chain started with the first's head blocks. */
+TEST(exact_keys_a_head_shared_inside_a_chunk_stays_each_conversations_own) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    b.exact = exact_grid();
+    const auto head = tok_run(1, 20);
+    const Request a = turn(7, cat(head, tok_run(1000, 280)), tok_run(9000, 8));
+    const Request c = turn(8, cat(head, tok_run(2000, 280)), tok_run(9100, 8));
+    const int32_t sa = serve_turn(f, b, a, 192);
+    const int32_t sc = serve_turn(f, b, c, 192);
+    REQUIRE(sa >= 0);
+    REQUIRE(sc >= 0);
+    std::vector<std::vector<int32_t>> fa, fc;
+    const CacheHit ha = b.lookup(turn(9, cat(cat(a.prompt, a.output), tok_run(3000, 100)), {}),
+                                 &fa, nullptr);
+    const CacheHit hc = b.lookup(turn(10, cat(cat(c.prompt, c.output), tok_run(3000, 100)), {}),
+                                 &fc, nullptr);
+    CHECK_EQ(ha.n_linear_tokens, 192);
+    CHECK_EQ(ha.checkpoint_slot, sa);
+    CHECK_EQ(hc.n_linear_tokens, 192);
+    CHECK_EQ(hc.checkpoint_slot, sc);
+    for (size_t g = 0; g < fa.size(); ++g) {
+        REQUIRE(!fa[g].empty() && !fc[g].empty());
+        CHECK(fa[g][0] != fc[g][0]);               /* the head: each its own block */
+    }
+    /* Neither shares an entry with the other: the head ends inside the first chunk. Nor is it a
+     * branch two prompts left (CacheHit::branch_at), whose snapshot would cut a third prompt's first
+     * chunk off the grid (Request::checkpoint_at) and so its cold run too. */
+    const CacheHit only_head = b.lookup(turn(11, cat(head, tok_run(4000, 280)), {}), nullptr, nullptr);
+    CHECK_EQ(only_head.n_attn_tokens, 0);
+    CHECK_EQ(only_head.branch_at, 0);
+}
+
+/* A prompt that shares whole chunks with another still shares them, and a prompt's own reply
+ * (written by decode) never stands in for a longer prompt's prefill of the same tokens. */
+TEST(exact_keys_share_whole_chunks_and_never_a_reply) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    b.exact = exact_grid();
+    const auto sys = tok_run(1, 192);                  /* two whole chunks */
+    const Request a = turn(7, cat(sys, tok_run(1000, 100)), tok_run(9000, 8));
+    serve_turn(f, b, a, 192);
+    const CacheHit h = b.lookup(turn(8, cat(sys, tok_run(2000, 100)), {}), nullptr, nullptr);
+    CHECK_EQ(h.n_attn_tokens, 192);
+    CHECK_EQ(h.n_linear_tokens, 192);
+    /* A prompt that ends where a chunk ends: its reply fills the next chunk's first blocks, and a
+     * prompt that carries those tokens in its prompt does not take them. */
+    const Request e = turn(9, tok_run(5000, 192), tok_run(6000, 64));
+    serve_turn(f, b, e, 192);
+    const CacheHit he = b.lookup(turn(10, cat(cat(e.prompt, e.output), tok_run(7000, 100)), {}),
+                                 nullptr, nullptr);
+    CHECK_EQ(he.n_attn_tokens, 192);
+    CHECK_EQ(he.n_linear_tokens, 192);
+}
+
+/* A lone prefill spans by its whole length (Scheduler::span_now_): a first turn under the bound
+ * cuts [64, 192) at the interval, its next turn over the bound spans it. Their blocks there differ,
+ * so the next turn resumes at the origin; both over the bound, or no span at all, it resumes deep. */
+TEST(exact_keys_carry_the_span_a_prompts_length_decides) {
+    struct Case { int64_t span_min; int32_t attn; };
+    for (const Case k : { Case{ 400, 64 }, Case{ 200, 192 }, Case{ -1, 192 }, Case{ 0, 192 } }) {
+        Fixture f;
+        REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+        PCBinding<PrefixCache> b(&f.pc);
+        b.exact = exact_grid(k.span_min);
+        const Request first = turn(7, tok_run(100, 300), tok_run(9000, 8));   /* 300 tokens */
+        serve_turn(f, b, first, 192);
+        const Request next = turn(8, cat(cat(first.prompt, first.output), tok_run(3000, 200)), {});
+        const CacheHit h = b.lookup(next, nullptr, nullptr);                 /* 508 tokens */
+        CHECK_EQ(h.n_attn_tokens, k.attn);
+    }
+}
+
+/* Without exact, the binding's keys are media_keys' alone: nearest hashes as it always did. */
+TEST(exact_keys_add_nothing_without_exact) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    const Request r = turn(7, tok_run(100, 300), {}, one_picture(32, 48, 0xc0ffee));
+    std::vector<MMContentKey> mine, plain;
+    b.request_keys(r, 0, &mine);
+    media_keys(r, &plain, 0);
+    CHECK(mine == plain);
+    b.exact = exact_grid();
+    b.request_keys(r, 0, &mine);
+    CHECK_EQ(mine.size(), plain.size() + 3);          /* [0, 64), [64, 192), [192, 300) */
+}
+
 /* ================================================================== retention policies */
 
 /* A retention policy is a documented extension point and nothing requires its keep set in any
@@ -8825,6 +9242,56 @@ TEST(a_restarted_cache_pages_a_conversation_back_byte_for_byte) {
     CHECK_EQ(f.kept_items, 21ll);
 }
 
+/* --prefix-resume exact with --prefix-cache-dir (#236): a conversation published under the exact
+ * grid's chunk keys goes to disk, and a restarted server's page-in (Engine::pcache_page_in, through
+ * pcache_page_in_request) reads its chain back keyed by the binding (IPrefixCache::request_keys),
+ * so the restore and lookup that follow find it. Keyed by media_keys alone, as before the binding
+ * carried the chunk keys, the page-in reads nothing and the next turn resumes from zero. */
+TEST(exact_keys_a_restarted_cache_pages_in_what_the_binding_looks_up) {
+    const std::string dir = radtest::tmp_path("pcache_exact_page_in");
+    (void)std::system(("rm -rf '" + dir + "'").c_str());
+    const Request first = turn(7, tok_run(100, 300), tok_run(9000, 8));
+    const Request next = turn(8, cat(cat(first.prompt, first.output), tok_run(3000, 100)), {});
+    PrefixStore::Config sc;
+    {
+        TierFixture x;
+        CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        PCBinding<PrefixCache> b(&x.f.pc);
+        b.exact = exact_grid();
+        REQUIRE(serve_turn(x.f, b, first, 192) >= 0);
+        REQUIRE(!copy_now(x.t).empty());
+        sc = store_cfg(dir, x);
+        PrefixStore st;
+        CHECK_OK(st.open(sc));
+        PcFlush fl;
+        CHECK_OK(pc_flush_cache(x.f.pc, x.t, &x.f.ck, st, all_admit(), &fl));
+        CHECK(fl.written_items > 0);
+    }
+    TierFixture y;
+    CHECK_OK(y.build(true, 4));
+    PrefixStore st;
+    CHECK_OK(st.open(sc));
+    int64_t ns = 0;
+    REQUIRE(pc_import(y.f.pc, st, &ns) > 0);
+    PCBinding<PrefixCache> b(&y.f.pc);
+    b.exact = exact_grid();
+    /* The engine's own path, through the interface: no binding means media keys alone. */
+    PcPageIn plain;
+    CHECK_OK(pcache_page_in_request(nullptr, y.f.pc, y.t, &y.f.ck, st, next, 0, &plain));
+    CHECK_EQ(plain.entries, 0ll);
+    CHECK(!plain.snap);
+    const IPrefixCache& keys = b;
+    PcPageIn r;
+    CHECK_OK(pcache_page_in_request(&keys, y.f.pc, y.t, &y.f.ck, st, next, 0, &r));
+    /* The first turn's chunks [0, 64) and [64, 192) are whole in the next turn too: 12 blocks of
+     * 16. Its [192, 300) was the prompt's last, partial chunk, keyed apart from the next turn's
+     * whole [192, 320), so the chain stops at 192, where the snapshot is. */
+    CHECK_EQ(r.entries, 12ll);
+    CHECK_EQ(r.failed, 0ll);
+    CHECK(r.snap);
+    CHECK_EQ((int64_t)b.restore_plan(next, 0).size(), 12ll);
+}
+
 /* A snapshot the store holds gives up its slot to a newer one without being lost, and a host
  * copy the store holds gives up its arena slot the same way. */
 TEST(store_held_copies_are_demoted_to_disk_not_lost) {
@@ -9028,4 +9495,26 @@ TEST(a_streamed_op_exists_only_for_a_capable_architecture_and_a_ring) {
     CHECK(kvstream_op_gated(ctx, "kv_resolve"));
     CHECK(!kvstream_op_gated(ctx, "kv_store"));
     CHECK(!kvstream_op_gated(ctx, "attn_paged"));
+}
+
+/* The backend selection itself: a host backend or unified memory never asks the driver for code
+ * objects, so the charge is zero and the receipt must not claim metadata. (M-09) */
+TEST(queue_scratch_is_zero_on_the_host_backend_and_on_unified_memory) {
+    RadDeviceProps host{};
+    host.is_host_backend = true;
+    RadQueueScratch h = rad_dev_resident_scratch_bytes(&host, 1);
+    CHECK_EQ(h.bytes, 0);
+    CHECK_EQ(h.largest_private, 0u);
+    CHECK(!h.metadata);
+
+    RadDeviceProps uni{};
+    uni.unified = true;
+    RadQueueScratch u = rad_dev_resident_scratch_bytes(&uni, 1);
+    CHECK_EQ(u.bytes, 0);
+    CHECK(!u.metadata);
+
+    /* and a null props is the same answer, not a crash */
+    RadQueueScratch n = rad_dev_resident_scratch_bytes(nullptr, 1);
+    CHECK_EQ(n.bytes, 0);
+    CHECK(!n.metadata);
 }
