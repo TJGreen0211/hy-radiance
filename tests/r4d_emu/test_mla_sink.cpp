@@ -55,14 +55,28 @@ RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
  * selection form reads `sel_bt` / `sel_len`, one table row a query row. */
 struct Problem {
     int heads = 8, bs = 4, window = 0, pages = 0, blocks = 0;
+    /* The key-buffer axis the launch declares: 0 leaves it out (its default, two buffers), 1 is
+     * the single-buffer form. */
+    int kb = 0;
     std::vector<int> qlen, ctx;
     std::vector<int> bt, used, cu;          /* paged */
     std::vector<int> sel_bt, sel_len;       /* selection */
     int sel_blocks = 0;
     std::vector<uint16_t> q, qr, kv;
     std::vector<float> sinks;
+    /* X-07: the same cache as the int8 latent row (`kv8`, `kv_dtype i8`) with `kv` rewritten to
+     * the values that row means, and a rotated cache (`kv_rot wht128`). */
+    std::vector<uint8_t> kv8;
+    bool i8 = false, rot = false;
+    int row8 = -1;                       /* the int8 row's published width, -1: kRow8 */
+    const char* kdt = nullptr;           /* `kv_dtype` / `kv_rot` overriding the flags above */
+    const char* krt = nullptr;
     int rows() const { return cu.empty() ? 0 : cu.back(); }
 };
+
+/* The int8 latent row's bytes at this geometry (r4d_row_i8.h: the codes, the four block scales,
+ * the rotary columns bf16). */
+constexpr int kRow8 = L + 4 * (L / 128) + 2 * R;   /* 656 */
 
 uint16_t bf(float v) { return rad_f32_to_bf16(v); }
 float fb(uint16_t v) { return rad_bf16_to_f32(v); }
@@ -129,8 +143,11 @@ void make_sel_from_paged(Problem& p) {
         }
 }
 
-/* f64: the keys [lo, hi) of table row `row`, the sink in the maximum and the denominator. */
-void ref_one(const Problem& p, const int* table, int lo, int hi, int r, int h, double* out) {
+/* f64: the keys [lo, hi) of table row `row`, the sink in the maximum and the denominator. With
+ * `rot` the cache is a rotated one (`kv_rot wht128`), so the accumulator's 128-wide blocks are
+ * un-rotated before the inverse scales them -- the order the kernel's out sites take. */
+void ref_one(const Problem& p, const int* table, int lo, int hi, int r, int h, double* out,
+             bool rot = false) {
     std::vector<double> s;
     std::vector<const uint16_t*> rows;
     const uint16_t* qv = &p.q[((size_t)r * p.heads + h) * L];
@@ -156,10 +173,24 @@ void ref_one(const Problem& p, const int* table, int lo, int hi, int r, int h, d
         den += w;
         for (int c = 0; c < L; ++c) out[c] += w * fb(rows[j][c]);
     }
+    /* The rotation the store folded into the block, undone: the normalised Hadamard (1 / sqrt(128)
+     * to every entry), which is its own inverse. An un-rotated block of 128 is a no-op. */
+    if (rot)
+        for (int b = 0; b < L / 128; ++b) {
+            double u[128];
+            for (int i = 0; i < 128; ++i) {
+                double x = 0;
+                for (int j = 0; j < 128; ++j)
+                    x += ((__builtin_popcount((unsigned)(i & j)) & 1) ? -1.0 : 1.0) *
+                         out[b * 128 + j];
+                u[i] = x * 0.08838834764831845;
+            }
+            for (int i = 0; i < 128; ++i) out[b * 128 + i] = u[i];
+        }
     for (int c = 0; c < L; ++c) out[c] /= den;
 }
 
-std::vector<double> ref_paged(const Problem& p) {
+std::vector<double> ref_paged(const Problem& p, bool rot = false) {
     const int M = p.rows(), S = (int)p.qlen.size();
     std::vector<double> want((size_t)M * p.heads * L);
     for (int s = 0; s < S; ++s)
@@ -170,19 +201,19 @@ std::vector<double> ref_paged(const Problem& p) {
             const int lo = p.window > 0 ? (int)std::max<long>(0, pos + 1 - p.window) : 0;
             for (int h = 0; h < p.heads; ++h)
                 ref_one(p, &p.bt[(size_t)s * p.blocks], lo, hi, r, h,
-                        &want[((size_t)r * p.heads + h) * L]);
+                        &want[((size_t)r * p.heads + h) * L], rot);
         }
     return want;
 }
 
-std::vector<double> ref_sel(const Problem& p) {
+std::vector<double> ref_sel(const Problem& p, bool rot = false) {
     const int M = p.rows();
     std::vector<double> want((size_t)M * p.heads * L);
     for (int r = 0; r < M; ++r) {
         const int hi = std::clamp(p.sel_len[r], 0, p.sel_blocks * p.bs);
         for (int h = 0; h < p.heads; ++h)
             ref_one(p, &p.sel_bt[(size_t)r * p.sel_blocks], 0, hi, r, h,
-                    &want[((size_t)r * p.heads + h) * L]);
+                    &want[((size_t)r * p.heads + h) * L], rot);
     }
     return want;
 }
@@ -219,7 +250,8 @@ struct Rope {
  * `scr` (if given) gets the scratch's words after the call: the split form writes its slots' parts
  * there, the fused form only the accumulator of a row and head (`kAccWords` floats).
  * `rope` passes the optional `rope_pos` operand (and its parameters); `qr` replaces the rotary
- * operand's columns, so a folded launch can be compared with a rotated one. */
+ * operand's columns, so a folded launch can be compared with a rotated one. The key-buffer axis
+ * comes from `p.kb`. */
 int launch(const Problem& p, bool sel, int form, std::vector<uint16_t>& out, int stable = -1,
            int64_t scratch_cut = 0, std::vector<uint32_t>* scr = nullptr,
            const Rope* rope = nullptr, const std::vector<uint16_t>* qr = nullptr, int hg = 0) {
@@ -230,7 +262,9 @@ int launch(const Problem& p, bool sel, int form, std::vector<uint16_t>& out, int
     t.push_back(tens(P.q.data(), RAD_BF16, { M, p.heads, L }));
     t.push_back(tens(qr ? const_cast<uint16_t*>(qr->data()) : P.qr.data(), RAD_BF16,
                      { M, p.heads, R }));
-    t.push_back(tens(P.kv.data(), RAD_BF16, { p.pages, 1, p.bs, W }));
+    t.push_back(p.i8 ? tens(P.kv8.data(), RAD_I8,
+                            { p.pages, 1, p.bs, (int64_t)(p.row8 < 0 ? kRow8 : p.row8) })
+                     : tens(P.kv.data(), RAD_BF16, { p.pages, 1, p.bs, W }));
     Params ps;
     ps.i("M", M);
     ps.i("heads", p.heads);
@@ -249,6 +283,11 @@ int launch(const Problem& p, bool sel, int form, std::vector<uint16_t>& out, int
     ps.i("block_size", p.bs);
     ps.f("scale", kScale);
     if (stable >= 0) ps.i("stable", stable);
+    if (p.kdt) ps.v.push_back(RadParam{ "kv_dtype", RAD_P_STR, 0, 0, p.kdt, 0.0 });
+    else if (p.i8) ps.v.push_back(RadParam{ "kv_dtype", RAD_P_STR, 0, 0, "i8", 0.0 });
+    if (p.krt) ps.v.push_back(RadParam{ "kv_rot", RAD_P_STR, 0, 0, p.krt, 0.0 });
+    else if (p.rot) ps.v.push_back(RadParam{ "kv_rot", RAD_P_STR, 0, 0, "wht128", 0.0 });
+    if (p.kb) ps.i("kb", p.kb);
     /* K-59's rad-tune axis: the workgroup's sixteen-head groups (the form pin is the test hook and
      * wins over it; this picks the group where no pin is set). */
     if (hg) ps.i("hg", hg);
@@ -342,7 +381,8 @@ bool close_to(const std::vector<uint16_t>& got, const std::vector<double>& want,
     return bad == 0;
 }
 
-/* Every form against the reference; forms 0..3 (same split count) bit for bit. */
+/* Every form against the reference; forms 0..3 (same split count) bit for bit, and each form with
+ * one LDS key buffer (`kb` 1) bit for bit against the same form's two. */
 void check_forms(const std::string& name, const Problem& p, bool sel) {
     const std::vector<double> want = sel ? ref_sel(p) : ref_paged(p);
     std::vector<uint16_t> first;
@@ -365,7 +405,15 @@ void check_forms(const std::string& name, const Problem& p, bool sel) {
             ok = false;
             note += " (bytes differ from the rule's form)";
         }
-        report(name + (sel ? " sel" : " paged") + " form " + std::to_string(form), ok, note.c_str());
+        Problem single = p;
+        single.kb = 1;
+        std::vector<uint16_t> one;
+        if (launch(single, sel, form, one) != RAD_OK || one != out) {
+            ok = false;
+            note += " (kb 1 differs)";
+        }
+        report(name + (sel ? " sel" : " paged") + " form " + std::to_string(form), ok,
+               note.c_str());
     }
 }
 
@@ -473,14 +521,18 @@ void check_stable(const std::string& name, const Problem& p, bool forms_pins = t
         }
     report(name + " stable 1: every row == its one-row launch (bytes)", same);
     if (forms_pins) {
-        bool forms = true;
+        bool forms = true, kb1 = true;
         for (int form : { 1, 2, 3, 5, 6 }) {
             if ((form == 2 && p.heads <= 16) || (form == 5 && p.heads <= 32)) continue;
-            std::vector<uint16_t> o;
+            Problem single = p;
+            single.kb = 1;
+            std::vector<uint16_t> o, k;
             forms = forms && launch(p, false, form, o, 1) == RAD_OK && o == all;
+            kb1 = kb1 && launch(single, false, form, k, 1) == RAD_OK && k == o;
         }
         report(name + " stable 1: HG 1 / 2 / 4, the element load and the fused form equal (bytes)",
                forms);
+        report(name + " stable 1: every form with one key buffer (kb 1) equal (bytes)", kb1);
         /* K-59: the `hg` axis rad-tune walks takes the same workgroup widths the form pins do, and
          * the bytes do not move. The pin is off here, so only the axis picks the group; a value the
          * shape cannot fill more than half (heads > 16 * (hg / 2), the law's own bound) must be
@@ -798,6 +850,137 @@ void check_rope(std::mt19937& rng) {
 
 }  // namespace
 
+/* X-07b: the int8 reader. Every row of `p.kv` quantised into the int8 latent row the store writes
+ * (`p.kv8`), and `p.kv` rewritten to exactly the values that row means -- `f32_to_bf16(scale *
+ * code)` in the latent columns, the rotary columns as they were -- so the two arms of a check read
+ * the same numbers by different paths. The block scale is the store's law: the block's largest
+ * magnitude over 127, rounded once. */
+void make_i8(Problem& p) {
+    p.kv8.assign((size_t)p.pages * p.bs * kRow8, 0);
+    const size_t nrows = (size_t)p.pages * p.bs;
+    for (size_t row = 0; row < nrows; ++row) {
+        uint16_t* const b = &p.kv[row * W];
+        uint8_t* const d = &p.kv8[row * kRow8];
+        float* const sc = (float*)(d + 512);          /* r4d_row_i8::scales_offset(L) */
+        uint16_t* const rp = (uint16_t*)(d + 512 + 4 * (L / 128));
+        for (int c = 0; c < R; ++c) rp[c] = b[L + c];   /* the rotary columns stay bf16 */
+        for (int blk = 0; blk < L / 128; ++blk) {
+            float amax = 0;
+            for (int c = 0; c < 128; ++c) amax = std::max(amax, std::fabs(fb(b[blk * 128 + c])));
+            const float qs = amax > 0 ? amax / 127.0f : 1.0f;
+            sc[blk] = qs;
+            for (int c = 0; c < 128; ++c) {
+                const double x = (double)fb(b[blk * 128 + c]) / (double)qs;
+                const int8_t code = (int8_t)std::lrint(std::fmax(-127.0, std::fmin(127.0, x)));
+                d[blk * 128 + c] = (uint8_t)code;
+                b[blk * 128 + c] = bf(qs * (float)code);
+            }
+        }
+    }
+    p.i8 = true;
+}
+
+/* X-07b: the int8 reader, at both `kv_rot` values and in both sinks: the two arms must be the
+ * same bytes through every launch form (they read the same numbers down different paths), the
+ * rotated epilogue must be the f64 un-rotation of the same accumulator, and a reader's refusals
+ * must be refused. */
+void check_i8(std::mt19937& rng) {
+    /* Every launch form on a cheap geometry (the single-slot form wants more than 16 heads), then
+     * the one at a served latent width through the fused form alone: the emulator costs the same
+     * in CPU time a card costs in ms, and this suite has a 120 s budget. */
+    struct G {
+        int heads;
+        std::vector<int> qlen, ctx;
+        std::vector<int> forms;
+    };
+    const std::vector<G> geoms = { { 32, { 2, 1 }, { 130, 60 }, { 0, 1, 2, 3, 4, 5, 6 } },
+                                   { 32, { 1 }, { 520 }, { 0 } } };
+    for (const auto& g : geoms)
+        for (bool sel : { false, true })
+        for (bool rot : { false, true }) {
+            const std::string tag = std::string(sel ? " sel" : " paged") +
+                                    (rot ? " wht128" : " none") +
+                                    (g.forms.size() > 1 ? "" : " ctx " + std::to_string(g.ctx[0]));
+            Problem b;
+            make_paged(b, g.qlen, g.ctx, g.heads, 4, 0, false, rng);
+            if (sel) make_sel_from_paged(b);
+            b.rot = rot;
+            Problem q = b;
+            make_i8(q);
+            q.rot = rot;
+            /* The bf16 arm reads exactly the numbers the reader means, as the row a cache has
+             * always had: same seed, same tables, same epilogue, so the two must agree in bytes. */
+            Problem bq = q;
+            bq.i8 = false;
+            bq.row8 = -1;
+            bq.kdt = nullptr;
+            const std::vector<double> want = sel ? ref_sel(q, rot) : ref_paged(q, rot);
+            std::vector<uint16_t> arm_b;
+            const int rb = launch(bq, sel, 0, arm_b, 1);
+            bool forms = rb == RAD_OK;
+            double err = 0;
+            if (rb == RAD_OK) forms = close_to(arm_b, want, err);
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "max_abs %.2e%s", err, rb == RAD_OK ? "" : " rc");
+            report("int8" + tag + ": the bf16 row of the values it means == f64", forms, buf);
+            /* every launch form: the int8 arm against the bf16 arm's own form, byte for byte, and
+             * against the same f64 answer */
+            for (int form : g.forms) {
+                if (form == 2 && b.heads <= 16) continue;
+                std::vector<uint16_t> ob, o8;
+                const int cb = launch(bq, sel, form, ob, 1), c8 = launch(q, sel, form, o8, 1);
+                bool ok = cb == RAD_OK && c8 == RAD_OK && ob == o8;
+                double e = 0;
+                if (cb == RAD_OK && c8 == RAD_OK) {
+                    ok = close_to(o8, want, e) && ok;
+                    /* K-41's `kb` 1 over the int8 row: the codes are decoded into the one key
+                     * buffer in place, behind the extra barrier, and the bytes do not move. */
+                    Problem q1 = q;
+                    q1.kb = 1;
+                    std::vector<uint16_t> k1;
+                    const bool kb1 = launch(q1, sel, form, k1, 1) == RAD_OK && k1 == o8;
+                    ok = ok && kb1;
+                    std::snprintf(buf, sizeof buf, "max_abs %.2e%s%s", e,
+                                  ob == o8 ? "" : " (forms differ)", kb1 ? "" : " (kb 1 differs)");
+                } else {
+                    std::snprintf(buf, sizeof buf, "rc %d/%d", cb, c8);
+                }
+                report("int8" + tag + " form " + std::to_string(form) + " == bf16, kb 1 == kb 2 (bytes)",
+                       ok, buf);
+            }
+        }
+    /* The refusals: an int8 row is another tensor, at a width its row has, with names that mean
+     * something. A bf16 kernel never had to say any of it. */
+    Problem q;
+    make_paged(q, { 1 }, { 40 }, 8, 4, 0, false, rng);
+    make_i8(q);
+    {
+        std::vector<uint16_t> out;
+        auto refused = [&](const char* name, Problem x, int want) {
+            char buf[48];
+            const int rc = launch(x, false, 0, out, 1);
+            std::snprintf(buf, sizeof buf, "rc %d, want %d", rc, want);
+            report(name, rc == want, buf);
+        };
+        Problem x = q;
+        x.i8 = false;                 /* the tensor is a bf16 row, the op told it is int8 */
+        x.kdt = "i8";
+        refused("kv_dtype i8 over a bf16 tensor refused (RAD_E_DTYPE)", x, RAD_E_DTYPE);
+        Problem y = q;
+        y.kdt = "fp8_e4m3";
+        refused("an unknown kv_dtype refused (RAD_E_UNSUPPORTED)", y, RAD_E_UNSUPPORTED);
+        Problem z = q;
+        z.krt = "blah";
+        refused("an unknown kv_rot refused (RAD_E_UNSUPPORTED)", z, RAD_E_UNSUPPORTED);
+        Problem w = q;
+        w.row8 = kRow8 - 16;          /* the scales and the rotary pieces go missing */
+        refused("an int8 row four 16-byte pieces short refused (RAD_E_SHAPE)", w, RAD_E_SHAPE);
+        Problem v = q;
+        v.row8 = kRow8 / 2;
+        refused("an int8 row with no rotary pieces refused (RAD_E_SHAPE)", v, RAD_E_SHAPE);
+    }
+}
+
 int main(int argc, char** argv) {
     std::mt19937 rng(20261121);
     const bool quick = argc > 1 && !std::strcmp(argv[1], "quick");
@@ -839,6 +1022,7 @@ int main(int argc, char** argv) {
     }
     stable_suite(rng, quick);
     check_rope(rng);
+    check_i8(rng);
     check_edge(16, 512, 600, rng);
     if (!quick) check_edge(64, 512, 530, rng);
     /* The selection form on its own tables: scattered pages, holes, a zero length. */
@@ -852,6 +1036,15 @@ int main(int argc, char** argv) {
                     b % 13 == 5 ? -1 : b % 11 == 7 ? p.pages + 1 : (b * 7 + r * 3) % p.pages;
         p.sel_len = { 0, 77, 200 };
         check_forms("sel scattered", p, true);
+    }
+    /* The `kb` axis declares the two values its instances exist for; anything else is refused
+     * there rather than launched at a form that is not compiled. */
+    {
+        Problem p;
+        make_paged(p, { 2 }, { 200 }, 16, 4, 512, false, rng);
+        p.kb = 3;
+        std::vector<uint16_t> o;
+        report("kb 3 refused (RAD_E_SHAPE)", launch(p, false, 0, o) == RAD_E_SHAPE);
     }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;

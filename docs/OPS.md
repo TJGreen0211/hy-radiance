@@ -3894,11 +3894,11 @@ refuses the graph rather than resolving a similar op.
 | `ihc_pre` | `M`(range) `n` `hc` `rows` `eps`:f64 `hc_eps`:f64 `post_mag`:f64/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`? |
 | `ihc_post` | `M`(range) `n` `hc` `dtype` | `y`, `post`, `h`:inout |
 | `rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `dtype` `group`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w?, `xn`?, `y`?, `x`?, `xq`?, `xs`? |
-| `mla_project_kv` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `mode` `dtype` | `a`, `b`w → `y` |
-| `mla_expand_gate` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `dtype` | `x`, `w`w, `g` → `y` |
+| `mla_project_kv` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `mode` `dtype` `kv_rot`? | `a`, `b`w → `y` |
+| `mla_expand_gate` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `dtype` `kv_rot`? | `x`, `w`w, `g` → `y` |
 | `mla_expand_gate_had_quant_i8g` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `group` `dtype` | `x`, `w`w, `g` → `q`, `scale`, `out_bf16`? |
-| `mla_attn_paged_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `window` `scale`:f64 `dtype` `stable`/opt `row0`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt | `q`, `q_rope`, `kv`, `block_table`, `seqused`, `cu_seqlens`, `sinks`w → `out`, `rope_pos`/opt |
-| `mla_attn_sel_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `blocks` `block_size` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt | `q`, `q_rope`, `kv`, `bt`, `length`, `sinks`w → `out`, `rope_pos`/opt |
+| `mla_attn_paged_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `window` `scale`:f64 `dtype` `stable`/opt `row0`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `block_table`, `seqused`, `cu_seqlens`, `sinks`w → `out`, `rope_pos`/opt |
+| `mla_attn_sel_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `blocks` `block_size` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `bt`, `length`, `sinks`w → `out`, `rope_pos`/opt |
 | `mla_row_norm_rope_store` | `M`(range) `latent` `rope_dim` `eps`:f64 `theta`:f64 `scale`:f64/opt `mode`/opt `sections`/opt `block_size` `dtype` | `row`:inout, `w`w, `positions`, `slot_mapping`, `kv_cache`:inout |
 | `mla_kv_split` | `M`(range) `heads` `k_dim` `v_dim` `rope_dim` `dtype` | `kvb`, `k_rope` → `k`, `v` |
 | `attn_kv_sink` | `M`(range) `N` `heads` `head_dim` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_q`, `cu_k`, `sinks`w → `out` |
@@ -3992,6 +3992,17 @@ libr4d's expand at four token tiles (prefill heights, aligned operands, not chai
 sixteen waves that stages the 64 tokens' latent block in LDS once for four column tiles, rather than
 each of a head's 16 column-tile workgroups loading it (K-50); its `stage` axis (1 = the unstaged form)
 moves no bit either.
+
+`kv_rot` (X-07, `none` when absent) names the frame of the latent cache the row is read in.
+`wht128` says the cache stores each 128-column block of a row as `WHT(x) / sqrt(128)`
+(`mla_row_norm_rope_store`, `r4d_row_i8.h`), so `absorb` rotates its result into that frame before
+its one rounding: `y[m,h,j'] = sum_{i<128} M[j'][i] * sum_{c<k_dim} a[m,h,c] * b[h*(kd+vd) + c][b*128 + i]`
+with `M[i][j] = (-1)^popcount(i & j) / sqrt(128)` (Sylvester order, no bit reversal) and `j = b*128 + i`.
+The scores are then the plain ones, `(R q) . (R x) = q . x`; the sum is still `c` ascending, and only
+the rotated row's rounding changes. `latent` must be a multiple of 128. `mla_expand_gate` (and
+`expand`) accept the flag and are inert: the latent a reader expands is the sink's output, un-rotated
+before it was written (design note §5), so both arms are byte-identical there. `none` is every byte
+this row had before the parameter existed.
 
 `mla_expand_gate` is `expand` followed by `gate_mul` over its output, `y[m, h*v_dim + c] =
 round(f32(round(expand[m,h,c])) * sigmoid(f32(g[m, h*v_dim + c])))`: the expansion is rounded to
@@ -4088,6 +4099,27 @@ maximum is taken (libref shifts by the maximum of the scores and the sink).
   rope-then-sink (a decode row, a verify's rows, the paged and the selected form, at a scale off 1)
   and holds the launch's stable promise folded too: a verify's rows equal their single-row decode,
   and the forms agree byte for byte.
+- **`kv_dtype` / `kv_rot`** (both ops, optional, default `bf16` / `none`) read the int8 latent row
+  the stores of design note X-07 write: `kv_dtype i8` makes the cache operand that byte row -- `L`
+  int8 codes, `L / 128` f32 block scales, the `rope_dim` rotary columns as bf16,
+  `L + 4 (L / 128) + 2 R` bytes, which needs `latent_dim` a multiple of 128 and 16-byte aligned rows
+  (`RAD_E_STRIDE` otherwise) -- and every latent column is read as `scale * code`; `kv_rot wht128`
+  says those columns are the rotated ones (the store folded a 128-wide Walsh-Hadamard into them,
+  its scale carrying `1 / sqrt(128)`), so the output vector's blocks are un-rotated by the same
+  transform before the denominator divides them. The scores read the stored columns as they are:
+  the query's latent is rotated into the same frame by `mla_project_kv`. A name that is neither is
+  `RAD_E_UNSUPPORTED`, `kv_dtype i8` over a bf16 operand is `RAD_E_DTYPE`, and a row too short for
+  its scales and rotary pieces (or a latent the block does not divide) is `RAD_E_SHAPE`. Only
+  libr4d's wide form reads it; the other forms (libref, libavx) read the same row and un-rotate
+  with the transform in double. `tests/r4d_emu/test_mla_sink.cpp` holds both sinks to the bf16 row
+  of exactly the values the reader means, byte for byte, through every launch form and at both
+  `kv_rot` values, and against an f64 un-rotation of the same accumulator; `r4d_selftest` runs the
+  pair on the card against libref.
+- **`kb`** (both ops, a launch axis, 1 or 2, default 2) is the count of LDS key buffers: 2
+  double-buffers the next 16-token chunk, which is already in registers while the current one is
+  multiplied, so its store waits for no barrier; 1 stores the chunk in place, which costs a third
+  barrier a chunk and halves the LDS (a workgroup more a WGP). The bytes are the same under both;
+  `rad-tune` picks it per geometry.
 - **`attn_kv_sink`** is dense attention over separate keys and values (the non-absorbed prefill).
   `cu_q`, `cu_k` hold absolute offsets into `q` and into `k` / `v`; sequence `s` has `m_s` query
   rows and `n_s >= m_s` key rows (otherwise `RAD_E_SHAPE`), query `i` sits at key index

@@ -1,7 +1,10 @@
 /* Absorbed MLA with a per-head sink logit (Hy4-flash): mla_attn_paged_sink (a paged latent cache,
  * one table a sequence, a sliding window counting the row's own token or none) and
  * mla_attn_sel_sink (a per-row table and length: the indexer's selection). Cache row of a token:
- * [latent 512 | rotated key 64] bf16. Design: kernels/mla_sink_attn.md of the Hy4-flash plan.
+ * [latent 512 | rotated key 64] bf16, or the int8 latent row a store of the same geometry writes
+ * ([512 codes | 4 scales] rotated | 64 rope columns, r4d_row_i8.h), which this reads when the op
+ * declares `kv_dtype i8` and dequantises into the LDS tile at the load. Design:
+ * kernels/mla_sink_attn.md of the Hy4-flash plan, notes/backlog/design/X-07.md for the int8 row.
  *
  * The kernel is attend_rows (r4d_mla.hip) with three changes: the rotary columns join the score
  * (one more WMMA a wave a chunk), the token range has a window lower bound, and the sink joins the
@@ -16,7 +19,8 @@
  * [128 quarter, 128 quarter + 128) and rotary columns [16 quarter, 16 quarter + 16); the four
  * partial dots meet in LDS and every wave adds them in the order 0, 1, 2, 3, so all four hold the
  * same scores. P goes to the value product as bf16 high part plus bf16 remainder. The next chunk's
- * keys are fetched into registers while the current one is multiplied; two barriers a chunk.
+ * keys are fetched into registers while the current one is multiplied; two barriers a chunk, or
+ * three with one key buffer (`kb` 1, K-41: half the LDS for a second workgroup a WGP).
  *
  * The stable law (WP16 perf.md 3.4.1, anchored at the row's first visible key): a row's range
  * [lo, hi) is cut into slots of 64 tokens with a window and of 128 at window 0 and in the selection
@@ -57,6 +61,7 @@
 #include "r4d_emit.h"
 #include "r4d_gdn_wmma.h"
 #include "r4d_rope.h"
+#include "r4d_row_i8.h"        /* the int8 row: decode16, kRotScale, its geometry */
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -67,7 +72,6 @@ namespace {
 constexpr int D = 512, RD = 64, W = D + RD, PART = D + 4;
 /* Row pitch of a staged token in LDS: 576 + 8, so consecutive rows do not share a bank pattern. */
 constexpr int kPitch = W + 8;
-constexpr int kPieces = 16 * W / 8; /* 16-byte pieces of a 16-token chunk */
 /* Super-chunks: 64 tokens with a window, 128 at window 0 and in the selection form. A lone
  * workgroup takes about 1.8 us a 16-token chunk (gfx1201), so a decode row's time is the chunks of
  * one super-chunk; more of them cost the partials' write and merge. The merge holds kMaxSplits. */
@@ -87,6 +91,11 @@ constexpr int kSpanPages = 160;
 
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
+    /* rot: not a stride -- the cache's latent columns are the rotated ones (`kv_rot wht128`), so
+     * the out columns leave the epilogue un-rotated (X-07 §3), 0 when they are not. It sits with
+     * the longs only so that the struct stays a multiple of 8 bytes (the ints and floats below are
+     * 92 bytes together); nothing else reads it as an offset. */
+    long rot;
     /* pos: the rotary's positions (`rope_pos`, [plane, rows] or [rows]) when the fragment is turned
      * here, null when q_rope arrives rotated. rope: 1 when it is -- the caller passes the raw
      * projection and the sink applies rope's own rotation, which is why no `rope` launch is needed
@@ -105,7 +114,7 @@ struct SinkMeta {
     int rope, plane, mode, n_sec, s0, s1, s2;
     float scale, rscale;
 };
-static_assert(sizeof(SinkMeta) == 12 * 8 + 8 + 8 + 20 * 4 + 2 * 4, "SinkMeta is a kernel argument "
+static_assert(sizeof(SinkMeta) == 13 * 8 + 8 + 8 + 20 * 4 + 2 * 4, "SinkMeta is a kernel argument "
               "by value and carries no padding");
 
 /* r4d_mla_sink_pin_form: 0 the launcher's rule, 1 sixteen heads a workgroup, 2 thirty-two, 3 the
@@ -159,6 +168,21 @@ __device__ __forceinline__ float sink_inv(float m, float d, float sink) {
     return c / fmaf(d, c, expf(sink - top));
 }
 
+/* The out site's rotated epilogue (X-07b, `kv_rot wht128`): the lane's eight tiles of one 128-wide
+ * block of its head's D=512 columns, already un-rotated in place (r4d_fwht_tile<8>, the layout this
+ * site holds -- col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e), scaled by the inverse and
+ * stored where the un-rotated epilogue stores. `live` is the slot's `den > 0`, so that a block no
+ * visible key reached is zero rather than NaN. */
+__device__ __forceinline__ void sink_out_rot(uint16_t* o, const v8f* v, int quarter, float vinv,
+                                             int lane, bool live) {
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            o[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e] =
+                f32_to_bf16(live ? v[mt][e] * vinv : 0.f);
+}
+
 /* The prologue's reads that no op of a pass writes: the row's visible range, its table row, and the
  * block's slice of that table. In the paged form `used`, `cu` and `bt` are the host's (input
  * operands), so a chained block runs this in front of its wait, which then covers the dependent
@@ -209,15 +233,31 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
 }
 
 /* FUSED: the fused form (m.fused), its own instance so its accumulator's registers do not touch
- * the other forms' schedule. */
-template <int HG, bool WIDE, bool SEL, bool FUSED>
+ * the other forms' schedule. KB: key buffers in LDS (K-41's `kb` axis). 2 double-buffers the
+ * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
+ * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m,
     SinkPro pro, int* span_pages) {
-    constexpr int NT = HG * 128, LOADS = (kPieces + NT - 1) / NT;
+    constexpr int NT = HG * 128;
+    /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes of an int8
+     * one (its 656 bytes are 41 whole pieces, so a piece never straddles a part of the row). */
+    constexpr int kRowPieces = KV8 ? (int)(r4d_row_i8::row_elems((D + RD) / 2, RD) / 16) : W / 8;
+    constexpr int kChunkPieces = 16 * kRowPieces;
+    constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
     static_assert(LOADS <= 32, "staged mask bits");
-    __shared__ __align__(16) uint16_t keys[2][16 * kPitch];
+    static_assert(KB == 1 || KB == 2, "one key buffer or two");
+    /* The buffer a chunk reads and the one its successor is stored into: the same buffer when
+     * there is only one, hence the mask on the chunk's slot index. */
+    constexpr int KMASK = KB - 1;
+    __shared__ __align__(16) uint16_t keys[KB][16 * kPitch];
+    /* The int8 row's four block scales a token, two chunks ahead with its row: the piece that
+     * carries them belongs to the thread that loads it, and the code pieces that need them belong
+     * to other threads, so they wait in LDS rather than travel in registers. They stay two slots
+     * under `kb` 1 as well: a slot is 256 bytes, and the in-place key store does not touch them. */
+    __shared__ __align__(16) float row_scale[2][KV8 ? 16 : 1][4];
     __shared__ __align__(32) float partial[HG * 4][32 * 8];
     __shared__ int visible[2][16];
     __shared__ long rows_at[2][16];
@@ -314,17 +354,29 @@ __device__ __forceinline__ void mla_sink_rows_body(
     };
     uint4 staged[LOADS];
     unsigned staged_ok = 0;
+    /* A row's four scales (the one 16-byte piece they are), read with the row's address two chunks
+     * ahead. Zeros where the token is not visible: its codes are zero there too. */
+    auto row_load_scale = [&](int slot, int token, long row) {
+        if constexpr (KV8) {
+            float4 s = make_float4(0, 0, 0, 0);
+            if (row >= 0)
+                s = *(const float4*)((const uint8_t*)kv + row + r4d_row_i8::scales_offset(D));
+            *(float4*)row_scale[slot][token] = s;
+        }
+    };
     auto fetch = [&](int slot) {
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT;
-            if (LOADS * NT > kPieces && flat >= kPieces) continue;
-            const int piece = flat % (W / 8);
-            const long row = rows_at[slot][flat / (W / 8)];
-            const bool ok = row >= 0;
-            const long at = ok ? row + piece * 8 : 0;
+            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
+            const int piece = flat % kRowPieces;
+            const long row = rows_at[slot][flat / kRowPieces];
+            /* The int8 row's scale piece is row_load_scale's; no thread stashes it. */
+            const bool ok = row >= 0 && !(KV8 && piece * 16 == D);
+            const long at = ok ? row + piece * (KV8 ? 16 : 8) : 0;
             if constexpr (WIDE) {
-                staged[j] = *(const uint4*)(kv + at);
+                staged[j] = KV8 ? *(const uint4*)((const uint8_t*)kv + at)
+                                : *(const uint4*)(kv + at);
                 if (!ok) staged[j] = make_uint4(0, 0, 0, 0);
             } else {
                 uint32_t w[4];
@@ -336,13 +388,32 @@ __device__ __forceinline__ void mla_sink_rows_body(
             staged_ok = ok ? staged_ok | 1u << j : staged_ok & ~(1u << j);
         }
     };
+    /* `b` is the chunk's slot (the one the next chunk reads): the keys go to the buffer slot `b`
+     * maps to, the visibility mask always to slot `b`. */
     auto stash = [&](int b) {
+        const int slot = b & KMASK;
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT;
-            if (LOADS * NT > kPieces && flat >= kPieces) continue;
-            const int token = flat / (W / 8), piece = flat % (W / 8);
-            *(uint4*)(keys[b] + token * kPitch + piece * 8) = staged[j];
+            if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
+            const int token = flat / kRowPieces, piece = flat % kRowPieces;
+            if constexpr (KV8) {
+                /* The codes are the row's first D bytes, sixteen a piece, and they land where the
+                 * bf16 row's eight columns would: `scale * code` as bf16, the rotated value the
+                 * store put there, so the tile below is read the same way for both rows. */
+                if (piece < D / 16) {
+                    uint4 lo, hi;
+                    r4d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
+                    uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
+                    *(uint4*)dst = lo;
+                    *(uint4*)(dst + 8) = hi;
+                } else if (piece > D / 16) {
+                    /* The rope columns, 16 bytes a piece: copied as they arrived. */
+                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
+                }
+            } else {
+                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = staged[j];
+            }
             if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
         }
     };
@@ -402,7 +473,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
     int slot = slot_of(first);
     if (begin < end) {
         /* The slice is in LDS: the wrapper's fill synced, or SEL's above did. */
-        if (tid < 32) rows_at[tid >> 4][tid & 15] = token_at(first + tid);
+        if (tid < 32) {
+            const long row = token_at(first + tid);
+            rows_at[tid >> 4][tid & 15] = row;
+            row_load_scale(tid >> 4, tid & 15, row);
+        }
         __syncthreads();
         fetch(0);
         stash(0);
@@ -417,8 +492,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
         const bool more = start + 16 < end;
         if (more) fetch(buf ^ 1);
         long ahead = -1;
-        if (tid < 16 && start + 32 < end) ahead = token_at(start + 32 + tid);
-        const uint16_t* tile = keys[buf];
+        if (tid < 16) {
+            if (start + 32 < end) ahead = token_at(start + 32 + tid);
+            row_load_scale(buf, tid, ahead);
+        }
+        const uint16_t* tile = keys[buf & KMASK];
         v8f dot = { 0 };
 #pragma unroll
         for (int s = 0; s < 8; ++s)
@@ -482,34 +560,60 @@ __device__ __forceinline__ void mla_sink_rows_body(
             value[mt] = mma(v, ph.f, value[mt]);
             value[mt] = mma(v, pl.f, value[mt]);
         }
-        if (more) stash(buf ^ 1);
+        if (more) {
+            /* One buffer: every wave's reads of the chunk are done before it is overwritten. */
+            if constexpr (KB == 1) __syncthreads();
+            stash(buf ^ 1);
+        }
         if (tid < 16) rows_at[buf][tid] = ahead;
         __syncthreads();
         buf ^= 1;
     }
+    /* fold() runs for every lane -- one without a head folds nothing -- so that the rotated
+     * epilogue's barrier below is reached by the whole block. */
+    if (FUSED) fold();
+    /* The rotated epilogue's half-wave exchange reads the other half of the lane's block, which is
+     * the partner lane's fold: publish the folds first. m.rot and FUSED are uniform in the block. */
+    if (FUSED && m.rot) __syncthreads();
     if (!mine) return;
     if (FUSED) {
-        fold();
         const float inv = sink_inv(acc_m, acc_d, sinks[(long)head * m.ss]);
+        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+        if (m.rot) {
+            v8f v[8];
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    v[mt][e] = acc[quarter * 128 + mt * 16 + 8 * (lane >> 4) + e];
+            r4d_fwht_tile<8>(v, lane);
+            sink_out_rot(o, v, quarter, inv * r4d_row_i8::kRotScale, lane, acc_d > 0);
+            return;
+        }
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
-                out[(long)r * m.orr + (long)head * m.oh + col] =
-                    f32_to_bf16(acc_d > 0 ? acc[col] * inv : 0.f);
+                o[col] = f32_to_bf16(acc_d > 0 ? acc[col] * inv : 0.f);
             }
         return;
     }
     if (m.splits == 1) {
         /* The sink joins the softmax once (sink_inv). One slot: the law's bytes as well. */
         const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
+        uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+        if (m.rot) {
+            r4d_fwht_tile<8>(value, lane);
+            sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
+            return;
+        }
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
-                out[(long)r * m.orr + (long)head * m.oh + col] = f32_to_bf16(value[mt][e] * inv);
+                o[col] = f32_to_bf16(value[mt][e] * inv);
             }
         return;
     }
@@ -563,6 +667,18 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
     }
     const float inv = sink_inv(acc_m, den, sinks[(long)head * m.ss]);
     uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh + 4 * t;
+    if (m.rot) {
+        /* A block is a wave's here: thread t holds columns 4t..4t+3, so a wave of 32 lanes holds
+         * one 128-wide block lane-major and its un-rotation is r4d_fwht_wave<128>. Every thread of
+         * the workgroup reaches this, so the exchange is not divergent. */
+        r4d_fwht_wave<128>((float*)&value, t & 31);
+        const float vinv = inv * r4d_row_i8::kRotScale;
+        o[0] = f32_to_bf16(value.x * vinv);
+        o[1] = f32_to_bf16(value.y * vinv);
+        o[2] = f32_to_bf16(value.z * vinv);
+        o[3] = f32_to_bf16(value.w * vinv);
+        return;
+    }
     o[0] = f32_to_bf16(value.x * inv);
     o[1] = f32_to_bf16(value.y * inv);
     o[2] = f32_to_bf16(value.z * inv);
@@ -574,8 +690,10 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
  * once. The sink's own reads -- the keys, the scratch, the rotary'd query, and the selection form's
  * tables -- stay behind the acquire, and every load it does behind it is a vector load
  * (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0" for every form), so the wait
- * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29). */
-template <int HG, bool WIDE, bool SEL, bool FUSED, class CH>
+ * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29).
+ * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
+ * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m) {
@@ -590,8 +708,8 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         __syncthreads();
     }
     if (CH::on) r4d_chain_wait_vec();
-    mla_sink_rows_body<HG, WIDE, SEL, FUSED>(q, qrot, kv, bt, used, cu, len, sinks, out, scratch, m,
-                                             pro, span_pages);
+    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB>(q, qrot, kv, bt, used, cu, len, sinks, out,
+                                                      scratch, m, pro, span_pages);
     if (CH::on) r4d_chain_done();
 }
 
@@ -657,23 +775,44 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long stable = r4d_geti_or(a, "stable", 0);
+    const long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
-    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
+    /* The cache row (X-07): `kv_dtype bf16` (the default) is the [latent | rotary] bf16 row,
+     * `i8` the int8 latent row a store of the same geometry writes (r4d_row_i8.h: the codes and
+     * their four scales, the rotary columns bf16). `kv_rot wht128` says the latent columns are the
+     * rotated ones, so the out columns leave the epilogue un-rotated by the same 128-point
+     * transform before the inverse scales them: out is what the cache means, not the frame it
+     * holds. The two are independent choices -- every pair of them is read -- and neither changes
+     * a shape; a row of either form is the same width and the same strides. */
+    const char* const kdt = r4d_gets(a, "kv_dtype");
+    const bool kv8 = kdt && !std::strcmp(kdt, "i8");
+    if (kdt && !kv8 && std::strcmp(kdt, "bf16")) return RAD_E_UNSUPPORTED;
+    const char* const krt = r4d_gets(a, "kv_rot");
+    long rot = 0;
+    if (krt && !std::strcmp(krt, "wht128")) rot = 1;
+    else if (krt && std::strcmp(krt, "none")) return RAD_E_UNSUPPORTED;
+    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != (kv8 ? RAD_I8 : RAD_BF16) ||
         o.dtype != RAD_BF16 || bt.dtype != RAD_I32 || sk.dtype != RAD_F32 ||
         (su && su->dtype != RAD_I32) || (cu && cu->dtype != RAD_I32) ||
         (len && len->dtype != RAD_I32))
         return RAD_E_DTYPE;
     const long rows = q.shape[0];
+    /* A row's width: W columns of bf16, or the int8 row's 656 bytes (512 codes, 4 scales, the 64
+     * rotary columns), which a bf16-shaped tensor of the same strides cannot express, so the int8
+     * row is a tensor of that many columns of one byte. */
+    const long kvw = kv8 ? r4d_row_i8::row_elems((D + RD) / 2, RD) : (long)W;
+    /* An int8 row exists only at a latent multiple of its block (row_elems says 0 otherwise), and
+     * the rotation of the out columns is defined on the same block. */
+    if (kv8 && kvw <= 0) return RAD_E_SHAPE;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
-        stable < 0 || stable > 1 || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
+        stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
         rows > 65535 || !row_tensor_ok(q, rows, heads, D) || !row_tensor_ok(qr, rows, heads, RD) ||
         !row_tensor_ok(o, rows, heads, D) || kv.rank != 4 || kv.shape[0] < 1 ||
-        kv.shape[0] > INT_MAX || kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < W ||
-        kv.stride[3] != 1 || kv.stride[2] < W || kv.stride[0] < bs * kv.stride[2] ||
+        kv.shape[0] > INT_MAX || kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw ||
+        kv.stride[3] != 1 || kv.stride[2] < kvw || kv.stride[0] < bs * kv.stride[2] ||
         bt.rank != 2 || bt.shape[1] < 1 || bt.shape[1] > INT_MAX / bs || bt.stride[1] < 1 ||
         bt.stride[0] < bt.shape[1] * bt.stride[1] || sk.rank != 1 || sk.shape[0] < heads ||
         sk.stride[0] < 1)
@@ -754,8 +893,12 @@ int sink_body(const RadArgs* a, RadStream stream) {
             splits = 1;
         }
     }
-    const bool wide = form != 3 && !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) &&
-                      !(kv.stride[2] % 8);
+    const bool wide = kv8 ? !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 16) &&
+                                    !(kv.stride[2] % 16)
+                          : form != 3 && !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) &&
+                                !(kv.stride[2] % 8);
+    /* An int8 row is read in 16-byte pieces, so it has no narrow path to fall back to. */
+    if (kv8 && !wide) return RAD_E_STRIDE;
     /* More heads a workgroup load each key chunk once for more of them: the widest group (64,
      * 32 or 16 heads) that still leaves 64 workgroups, two to each of the card's 32 WGPs. The
      * choice moves no bits. */
@@ -794,6 +937,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
                       o.stride[0],
                       o.stride[1],
                       sk.stride[0],
+                      rot,
                       rpos,
                       rtheta,
                       (int)rows,
@@ -829,23 +973,31 @@ int sink_body(const RadArgs* a, RadStream stream) {
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
-#define SINK_EMIT3(HG, WD, FU, CH)                                                                 \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, SEL, FU, CH>),                                         \
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB)                                                         \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB>),                                 \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, m)
-#define SINK_EMIT2(HG, WD, FU)                                                                     \
-    (chain ? SINK_EMIT3(HG, WD, FU, r4dchain) : SINK_EMIT3(HG, WD, FU, R4dUnchained))
-#define SINK_EMIT(HG, WD) (fused ? SINK_EMIT2(HG, WD, true) : SINK_EMIT2(HG, WD, false))
+#define SINK_EMIT3(HG, WD, K8, FU, KB)                                                             \
+    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB) : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB))
+#define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
+    (fused ? SINK_EMIT3(HG, WD, K8, true, KB) : SINK_EMIT3(HG, WD, K8, false, KB))
+/* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
+#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
-    if (hg == 4)
-        rc = wide ? SINK_EMIT(4, true) : SINK_EMIT(4, false);
+    if (kv8) {
+        if (hg == 4) rc = SINK_EMIT(4, true, true);
+        else if (hg == 2) rc = SINK_EMIT(2, true, true);
+        else rc = SINK_EMIT(1, true, true);
+    } else if (hg == 4)
+        rc = wide ? SINK_EMIT(4, true, false) : SINK_EMIT(4, false, false);
     else if (hg == 2)
-        rc = wide ? SINK_EMIT(2, true) : SINK_EMIT(2, false);
+        rc = wide ? SINK_EMIT(2, true, false) : SINK_EMIT(2, false, false);
     else
-        rc = wide ? SINK_EMIT(1, true) : SINK_EMIT(1, false);
+        rc = wide ? SINK_EMIT(1, true, false) : SINK_EMIT(1, false, false);
 #undef SINK_EMIT
 #undef SINK_EMIT2
 #undef SINK_EMIT3
+#undef SINK_EMIT4
     if (rc == RAD_OK && splits > 1)
         rc = chain ? R4D_EMIT(stream, (merge_sink<r4dchain>), dim3((unsigned)rows, (unsigned)heads),
                               dim3(128), 0, (const float*)scr, sp, op, m)

@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mem/kvcompact.h"
 #include "mem/pcstore.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
@@ -203,6 +204,12 @@ public:
      * never came up still logs its setup. The report then repeats the error on an E line, so the
      * log's tail shows it. */
     void print_startup_report(int status);
+    /* The pin swap guard and gate, run once after the pin/lock accounting is final and before
+     * the server accepts work: memory.swap.max=0 on this process's own cgroup when some pinned
+     * memory is unlocked (core/device/pin_gate.h), then RAD_E_UNSUPPORTED with the gate's message
+     * when the process can still swap and 1 GiB or more is unlocked, unless
+     * RADIANCE_ALLOW_SWAPPABLE_PIN=1. RAD_OK when the start may go on. */
+    int pin_swap_guard_and_gate();
     /* The report as JSON, with the hardware re-read, since link and clock state only mean
      * something under load (/diagnostics). The reading is reused for a second and covers only the
      * serving cards' power-management files (hardware_facts). */
@@ -239,6 +246,8 @@ private:
     friend struct TableFillTestAccess;
     friend struct TableResolveTestAccess;
     friend struct LoadGateTestAccess;
+    friend struct EngineArenaTestAccess;
+    friend struct PinGateTestAccess;
     /* One thread per tensor-parallel rank, each owning one device. Ranks share the address
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
@@ -957,12 +966,28 @@ private:
     void loan_tick(bool idle);
     bool     lending_ = false;
     uint64_t loan_last_ns_ = 0;
+    /* KV loan compaction (M-15b): the policy and a pass's life are mem/kvcompact.h's; the engine
+     * gives it the device. compact_tick runs from loan_tick under the scheduler's lock: it
+     * configures the compactor on first use (RADIANCE_KV_COMPACT_MIB / _BLOCKS) and ticks it. The
+     * hooks copy on every rank's compute stream (runtime/kvmove.h) and record an event per rank,
+     * so every step that reads a moved block runs after its copy. */
+    void compact_tick();
+    KvCompactor          compactor_;
+    bool                 compactor_init_ = false;
+    std::vector<RadEvent> compact_ev_;    /* per rank, made on that rank's device */
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
     int  arena_step(const RadBatch* b, bool ahead);
     void arena_tick(uint64_t now_ns);
+    /* The loop has collected step `step`; `latest` when it issued none ahead of it, so that step
+     * is the latest one the arena was set for (arena_step). */
+    void arena_collected(int step, bool latest);
+    /* The prefill stagers' two floors over the ranks, for the scheduler (Engine::serve): the
+     * smallest pass every rank's stager arms for, and the smallest prompt chunk below it; 0
+     * where no rank has a stager. */
+    void stager_floors(int64_t* stage_rows, int64_t* arm_rows) const;
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* The span's shared level (Engine::probe_arena_levels): the rows of the level a step of one
@@ -972,6 +997,16 @@ private:
     int64_t  arena_floor_ = 0;
     int64_t  arena_last_ = 0;
     uint64_t arena_floor_ns_ = 0;
+    /* The latest step runs below the full plan and is staged all the same (arena_step), and the
+     * loop has not collected it yet: its copies may still be going, and the floor does not fall
+     * under them (arena_tick). */
+    bool     arena_ring_step_ = false;
+    /* A step staged below the full plan pins the floor at the full plan until it is collected:
+     * the step (-1: none), and the floor the steps since would have left without the pin
+     * (arena_floor_reach), which arena_collected puts back. A step staged below the full plan
+     * while one is pending takes its place. */
+    int        arena_back_step_ = -1;
+    ArenaFloor arena_back_;
     /* VRAM the budget reserves for allocations after start(), on top of --gpu-headroom-mib: the
      * step batch's staging (allocated by serve()) and what is built on first use, if ever (the KV
      * tiers' copy staging, the second compute lane's queue). Bring-up's final VRAM reading is
@@ -1087,6 +1122,8 @@ private:
      * /diagnostics request. */
     bool        probed_ = false;
     int64_t     memlock_soft_ = -1;
+    bool        pin_swap_checked_ = false;
+    bool        pin_gate_logged_ = false;   /* the allowed gate line has been said */
     std::string io_uring_;
     /* The last /diagnostics hardware reading, reused for kDiagReuseNs. The SMU answers the card
      * files under the driver's power-management lock, so a polling client must not become a

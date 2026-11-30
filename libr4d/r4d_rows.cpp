@@ -698,7 +698,7 @@ static const RadOperandSpec oGateMul[] = {
 };
 static const RadParamSpec pMlaProjectKv[] = {
     P_INT("M"), P_INT("heads"), P_INT("k_dim"), P_INT("v_dim"), P_INT("latent_dim"),
-    P_STR("mode"), P_STR("dtype"),
+    P_STR("mode"), P_STR("dtype"), P_STRO("kv_rot"),
 };
 static const RadOperandSpec oMlaProjectKv[] = {
     {"x", RAD_OPD_IN, 0}, {"w", RAD_OPD_WEIGHT, 0}, {"y", RAD_OPD_OUT, 0},
@@ -706,6 +706,7 @@ static const RadOperandSpec oMlaProjectKv[] = {
 /* mla_expand_gate: mla_project_kv's expand with gate_mul folded into its store (libr4d only). */
 static const RadParamSpec pMlaExpandGate[] = {
     P_INT("M"), P_INT("heads"), P_INT("k_dim"), P_INT("v_dim"), P_INT("latent_dim"), P_STR("dtype"),
+    P_STRO("kv_rot"),
 };
 static const RadOperandSpec oMlaExpandGate[] = {
     {"x", RAD_OPD_IN, 0}, {"w", RAD_OPD_WEIGHT, 0}, {"g", RAD_OPD_IN, 0}, {"y", RAD_OPD_OUT, 0},
@@ -2260,7 +2261,10 @@ static const RadParamSpec pMlaAttnPagedSink[] = { P_INT("M"),          P_INT("he
                                                   P_F64("scale"),      P_STR("dtype"),
                                                   P_INTO("stable"),    P_F64O("rope_theta"),
                                                   P_F64O("rope_scale"), P_STRO("rope_mode"),
-                                                  P_STRO("rope_sections") };
+                                                  P_STRO("rope_sections"),
+                                                  P_STRO("kv_dtype"),    /* X-07: bf16 rows, or
+                                                                        * the int8 latent row */
+                                                  P_STRO("kv_rot") };   /* none | wht128 */
 static const RadOperandSpec oMlaAttnPagedSink[] = { { "q", RAD_OPD_IN, 0 },
                                                     { "q_rope", RAD_OPD_IN, 0 },
                                                     { "kv", RAD_OPD_IN, 0 },
@@ -2276,7 +2280,9 @@ static const RadParamSpec pMlaAttnSelSink[] = { P_INT("M"),          P_INT("head
                                                 P_F64("scale"),      P_STR("dtype"),
                                                 P_INTO("stable"),    P_F64O("rope_theta"),
                                                 P_F64O("rope_scale"), P_STRO("rope_mode"),
-                                                P_STRO("rope_sections") };
+                                                P_STRO("rope_sections"),
+                                                P_STRO("kv_dtype"),     /* as the paged sink's */
+                                                P_STRO("kv_rot") };
 static const RadOperandSpec oMlaAttnSelSink[] = { { "q", RAD_OPD_IN, 0 },
                                                   { "q_rope", RAD_OPD_IN, 0 },
                                                   { "kv", RAD_OPD_IN, 0 },
@@ -4002,11 +4008,16 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("mla_project_kv", pMlaProjectKv, oMlaProjectKv,
            "Per-head absorption or expansion through the checkpoint's kv_b, rows head-major with each head's "
            "k_dim key rows then its v_dim value rows. absorb: [M,heads,k_dim] -> [M,heads,latent]; expand: "
-           "[M,heads,latent] -> [M,heads,v_dim]. mla_project with unequal K and V widths."),
+           "[M,heads,latent] -> [M,heads,v_dim]. mla_project with unequal K and V widths. `kv_rot` "
+           "`wht128` says the latent cache's rows are rotated (r4d_row_i8.h), so absorb rotates its q_lat "
+           "into that frame: each (token, head) row's 128-column blocks by the same WHT and kRotScale, "
+           "before the one rounding. `none` is the plain row. The expand ignores it (the sink un-rotated "
+           "the latent it reads before it wrote it)."),
     SCHEMA("mla_expand_gate", pMlaExpandGate, oMlaExpandGate,
            "mla_project_kv's expand followed by gate_mul in one launch: y = round(f32(round(sum_j "
            "x[m,h,j] * w[h*(k_dim+v_dim) + k_dim + c][j])) * sigmoid(f32(g[m, h*v_dim + c]))). "
-           "Byte-identical to the two ops it replaces."),
+           "Byte-identical to the two ops it replaces. `kv_rot` is accepted and inert: the expansion "
+           "reads the latent after the sink's un-rotation."),
     SCHEMA("mla_expand_gate_had_quant_i8g", pMlaExpandGateQuant, oMlaExpandGateQuant,
            "mla_expand_gate and had_quant_act_i8g in one launch: the expansion's gated bf16 product "
            "[M, heads * v_dim], a 128-wide Hadamard along it and the int8 quantiser (the codes "
@@ -6526,12 +6537,19 @@ static const RadTunable tAttnSplit[] = {
  * tests/r4d_emu/test_mla_sink.cpp, pinned and by this axis). 0 is the launcher's law: the widest
  * group that still leaves 64 workgroups, two to each of the card's 32 WGPs. A group the shape
  * cannot fill more than half is refused at launch, so a sweep only pays for the points it can use.
- * The planned `rt`, `sw` (F2.2) and `kb` (F2.3) kernels are not in the tree yet; when they land
- * they join this table. */
+ * The planned `rt` and `sw` (F2.2) kernels are not in the tree yet; when they land they join
+ * this table.
+ *
+ * `kb` (K-41): key buffers in LDS. One halves the
+ * LDS (a second workgroup a WGP) and pays a third barrier a chunk; every wave has done with the
+ * chunk before it is overwritten, so the bytes are the two buffers' (tests/r4d_emu/test_mla_sink.cpp
+ * and r4d_selftest walk both). */
 static const int64_t kMlaSinkHg[] = { 0, 1, 2, 4 };
+static const int64_t kMlaSinkKb[] = { 2, 1 };
 static const RadTunable tMlaSink[] = {
   { "hg", kMlaSinkHg, NELEM(kMlaSinkHg), 0,
     "sixteen-head groups a workgroup; 0 = the widest that leaves 64 workgroups" },
+  { "kb", kMlaSinkKb, NELEM(kMlaSinkKb), 2, "key buffers in LDS: 2 double-buffers the fetched chunk, 1 stores it in place for 18.7 KiB less" },
 };
 
 /* ------------------------------------------------------- the MoE rows' forms (moe_gemm_q's op)
