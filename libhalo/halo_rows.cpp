@@ -2314,6 +2314,9 @@ static const RadParamSpec pKvStore[] = {
      * be derived from the tokens written (halo.h, halo_kv_store_fp8). */
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    /* libr4d's and libavx's int8 latent row (design note X-07): declared so the schemas agree;
+     * libhalo writes only the generic int8 row and declines a store that sets it. */
+    P_INTO("rope_dim"),
 };
 static const RadOperandSpec oKvStore[] = {
     { "k",            RAD_OPD_IN,    0 },
@@ -2331,6 +2334,7 @@ static const RadParamSpec pKvStoreStreamed[] = {
     { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    P_INTO("rope_dim"),      /* as kv_store's (X-07); declined, as there */
 };
 static const RadOperandSpec oKvStoreStreamed[] = {
     { "k",            RAD_OPD_IN,    0 },

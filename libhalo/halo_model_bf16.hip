@@ -2437,6 +2437,7 @@ extern "C" int halo_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;
     if (g.kv->dtype != RAD_I8) return HALO_NO(RAD_E_DTYPE);
+    if (halo_geti_or(a, "rope_dim", 0) > 0) return HALO_NO(RAD_E_UNSUPPORTED);   /* X-07's row */
     if (g.head_dim % 4 || g.head_dim > 1024) return HALO_NO(RAD_E_SHAPE);
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
@@ -2459,7 +2460,10 @@ extern "C" int halo_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream);
 extern "C" int halo_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     const RadTensor* kvt = halo_opt(a, 3);
-    if (kvt && kvt->dtype == RAD_I8) return kv_store_streamed_i8(a, stream);
+    if (kvt && kvt->dtype == RAD_I8) {
+        if (halo_geti_or(a, "rope_dim", 0) > 0) return HALO_NO(RAD_E_UNSUPPORTED);   /* X-07's row */
+        return kv_store_streamed_i8(a, stream);
+    }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;

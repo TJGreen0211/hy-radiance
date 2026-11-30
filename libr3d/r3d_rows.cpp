@@ -136,7 +136,10 @@ static const RadOperandSpec oRope[] = { { "qkv", RAD_OPD_INOUT, 0 },
 
 static const RadParamSpec pKvStore[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"),
                                          P_INT("block_size"), P_STR("kv_dtype"),
-                                         P_F64O("k_scale"), P_F64O("v_scale") };
+                                         P_F64O("k_scale"), P_F64O("v_scale"),
+                                         /* X-07's int8 latent row, declared so the schemas agree;
+                                          * libr3d has no int8 store, so it never applies here */
+                                         P_INTO("rope_dim") };
 static const RadOperandSpec oKvStore[] = { { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
                                            { "slot_mapping", RAD_OPD_IN, 0 },
                                            { "kv_cache", RAD_OPD_INOUT, 0 } };
