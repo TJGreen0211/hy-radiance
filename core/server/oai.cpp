@@ -471,17 +471,6 @@ std::string str_or(const json& o, const char* k, const std::string& def = std::s
  * because the label is serialised into JSON. Control bytes are dropped at the door: the label
  * is logged on release and shown on the dashboard, and an embedded ESC sequence would drive
  * whatever terminal renders it. */
-bool cache_retain_asked(const std::string& v) {
-    size_t a = 0, b = v.size();
-    while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
-    while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
-    static const char kWord[] = "retain";
-    if (b - a != sizeof kWord - 1) return false;
-    for (size_t i = 0; i < sizeof kWord - 1; ++i)
-        if (std::tolower((unsigned char)v[a + i]) != kWord[i]) return false;
-    return true;
-}
-
 std::string session_label_of(const std::string& s) {
     std::string t = log_sanitize(s);
     constexpr size_t kMax = 128;
@@ -520,6 +509,17 @@ bool get_any(const json& b, std::initializer_list<const char*> keys, T* out, boo
 }
 
 }  /* namespace */
+
+bool cache_retain_asked(const std::string& v) {
+    size_t a = 0, b = v.size();
+    while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
+    while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
+    static const char kWord[] = "retain";
+    if (b - a != sizeof kWord - 1) return false;
+    for (size_t i = 0; i < sizeof kWord - 1; ++i)
+        if (std::tolower((unsigned char)v[a + i]) != kWord[i]) return false;
+    return true;
+}
 
 KeyPolicy request_key_policy() {
     KeyPolicy p;
