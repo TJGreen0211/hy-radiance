@@ -10243,7 +10243,7 @@ TEST(past_the_ttl_a_kept_conversation_is_held_on_disk_and_pages_back) {
     const int64_t gone = x.f.pc.expire(rad_mono_ns() + 2 * hour, hour, 72 * hour);
     CHECK_EQ(gone, 20ll);                               /* b's entries */
     CHECK_EQ(x.f.pc.resident(), 0ll);                   /* nothing left in VRAM */
-    for (const BlockHash& k : ka) CHECK(x.t.disk_only(k));
+    for (size_t i = 0; i < 20; ++i) CHECK(x.t.disk_only(ka[i]));   /* the published blocks */
     CHECK_EQ(x.t.arena().used_slots(), 0ll);            /* nor in host memory */
     CHECK(x.f.pc.stats().keep_demoted > 0);
     CHECK(x.f.pc.restorable_from(b, {}).empty());
