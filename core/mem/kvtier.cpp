@@ -71,6 +71,7 @@ void IdleTiers::reset() {
     sessions_.clear();
     roots_.clear();
     host_lru_.clear();
+    disk_lru_.clear();
     wb_q_.clear();
     clean_q_.clear();
     room_.clear();
@@ -83,6 +84,10 @@ void IdleTiers::reset() {
 std::string IdleTiers::report() const { return report_; }
 
 void IdleTiers::unlist(Rec& r) {
+    if (r.dlisted) {
+        disk_lru_.erase(r.dit);
+        r.dlisted = false;
+    }
     if (!r.listed) return;
     host_lru_.erase(r.it);
     r.listed = false;
@@ -101,8 +106,28 @@ void IdleTiers::touch(const BlockHash& key, Rec& r, uint64_t now_ns) {
 
 void IdleTiers::relist(const BlockHash& key, Rec& r) {
     if (r.pending || r.tier == KVTier::Device || r.listed) return;
-    r.it = host_lru_.emplace_hint(host_lru_.end(), LruKey{ r.used_ns, r.depth }, key);
+    const LruKey k = key_of(r);
+    r.it = host_lru_.emplace_hint(host_lru_.end(), k, key);
     r.listed = true;
+    if (r.disk) {
+        r.dit = disk_lru_.emplace_hint(disk_lru_.end(), k, key);
+        r.dlisted = true;
+    }
+}
+
+void IdleTiers::set_disk_flag(const BlockHash& key, Rec& r, bool disk) {
+    if (r.disk == disk) return;
+    const bool was = r.listed;
+    unlist(r);
+    r.disk = disk;
+    if (was) relist(key, r);
+}
+
+void IdleTiers::to_disk_only(Rec& r) {
+    unlist(r);
+    give_slot(r.host_slot);
+    r.host_slot = -1;
+    ++stats_.to_disk_only;
 }
 
 bool IdleTiers::wants_copy(const Rec& r) const {
@@ -159,13 +184,14 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 /* ------------------------------------------------------------------ the cache's notices */
 
 void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                          int64_t depth) {
+                          int64_t depth, bool keep) {
     if (!host_on()) return;
     std::lock_guard lk(mu_);
     Rec& r = recs_[key];
     if (r.tier == KVTier::Device && !r.pending) r.blocks = blocks;
-    /* Before touch, which files a host record under it. */
+    /* Before touch, which files a host record under them. */
     r.depth = depth;
+    if (keep) r.keep = true;
     /* For a device record this is a timestamp and a hash insert, cheap enough for the publish
      * path. */
     touch(key, r, now_ns);
@@ -325,7 +351,7 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     by_value.reserve(refused.size());
     for (const BlockHash& k : refused) {
         const Rec& r = recs_[k];
-        by_value.push_back({ LruKey{ r.used_ns, r.depth }, k });
+        by_value.push_back({ key_of(r), k });
     }
     std::sort(by_value.begin(), by_value.end(),
               [&less](const auto& a, const auto& b) { return less(b.first, a.first); });
@@ -444,6 +470,36 @@ void IdleTiers::expired(uint64_t cutoff_ns, size_t max, std::vector<BlockHash>* 
         out->push_back(it->second);
 }
 
+void IdleTiers::expired_keep(uint64_t cutoff_ns, uint64_t keep_cutoff_ns,
+                             std::vector<BlockHash>* gone, int64_t* to_disk) {
+    std::lock_guard lk(mu_);
+    int64_t moved = 0;
+    /* Two runs, each in clock order: the records ordered as usual, then the kept ones the store
+     * does not hold yet (LruKey::first). In each the walk stops at the first record used since
+     * the cutoff, and every record before it leaves the list, so no call walks the same ones. */
+    auto walk = [&](HostLru::iterator it, bool tail) {
+        while (it != host_lru_.end() && it->first.first == tail && it->first.used_ns < cutoff_ns) {
+            const BlockHash key = it->second;
+            ++it;
+            auto ri = recs_.find(key);
+            if (ri == recs_.end()) continue;
+            Rec& r = ri->second;
+            if (r.keep && r.disk && r.host_slot >= 0 && r.used_ns >= keep_cutoff_ns) {
+                to_disk_only(r);
+                ++moved;
+                continue;
+            }
+            /* Off the list now, so the next run of this walk does not meet it again before the
+             * cache's forget() erases it. */
+            unlist(r);
+            gone->push_back(key);
+        }
+    };
+    walk(host_lru_.begin(), /*tail=*/false);
+    walk(host_lru_.lower_bound(LruKey{ 0, INT64_MAX, true }), /*tail=*/true);
+    if (to_disk) *to_disk = moved;
+}
+
 bool IdleTiers::plan_promote(const BlockHash& key, TierJob* out) {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
@@ -549,15 +605,19 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
 /* ------------------------------------------------------------------ the store on disk */
 
-void IdleTiers::add_disk(const BlockHash& key, uint64_t used_ns, int64_t depth) {
+void IdleTiers::add_disk(const BlockHash& key, uint64_t used_ns, int64_t depth, bool keep) {
     if (!host_on()) return;
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
-    if (it != recs_.end()) { it->second.disk = it->second.disk || it->second.tier == KVTier::Host; return; }
+    if (it != recs_.end()) {
+        if (it->second.tier == KVTier::Host) set_disk_flag(key, it->second, true);
+        return;
+    }
     Rec& r = recs_[key];
     r.tier = KVTier::Host;
     r.host_slot = -1;
     r.disk = true;
+    r.keep = keep;
     r.used_ns = used_ns;
     r.depth = depth;
 }
@@ -579,19 +639,14 @@ int IdleTiers::page_in_slot(const BlockHash& key, int32_t* slot) {
     if (r.pending || r.doomed || r.tier != KVTier::Host || r.host_slot >= 0 || !r.disk)
         return RAD_E_STATE;
     int32_t s = arena_.alloc();
-    if (s < 0) {
-        /* Room from the oldest host copy the store also holds: losing it loses nothing. */
-        for (auto v = host_lru_.begin(); v != host_lru_.end(); ++v) {
-            auto vi = recs_.find(v->second);
-            if (vi == recs_.end()) continue;
-            Rec& vr = vi->second;
-            if (!vr.disk || vr.pending || vr.host_slot < 0) continue;
-            unlist(vr);
-            give_slot(vr.host_slot);
-            vr.host_slot = -1;
-            ++stats_.to_disk_only;
-            break;
-        }
+    /* Room from the oldest host copy the store also holds: losing it loses nothing. disk_lru_
+     * holds exactly those, so this is one step, not a walk of the tier. */
+    while (s < 0 && !disk_lru_.empty()) {
+        auto vi = recs_.find(disk_lru_.begin()->second);
+        if (vi == recs_.end()) { disk_lru_.erase(disk_lru_.begin()); continue; }
+        Rec& vr = vi->second;
+        if (vr.host_slot < 0) { unlist(vr); continue; }
+        to_disk_only(vr);
         s = arena_.alloc();
     }
     if (s < 0) return RAD_E_FULL;
@@ -625,6 +680,7 @@ bool IdleTiers::persist_view(const BlockHash& key, PersistView* v) const {
     const Rec& r = it->second;
     v->host_slot = r.host_slot;
     v->disk = r.disk;
+    v->keep = r.keep;
     v->pending = r.pending || r.doomed;
     v->used_ns = r.used_ns;
     v->depth = r.depth;
@@ -635,7 +691,7 @@ bool IdleTiers::persist_view(const BlockHash& key, PersistView* v) const {
 void IdleTiers::set_disk(const BlockHash& key) {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
-    if (it != recs_.end() && !it->second.pending) it->second.disk = true;
+    if (it != recs_.end() && !it->second.pending) set_disk_flag(key, it->second, true);
 }
 
 bool IdleTiers::clear_disk(const BlockHash& key) {
@@ -643,7 +699,7 @@ bool IdleTiers::clear_disk(const BlockHash& key) {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     Rec& r = it->second;
-    r.disk = false;
+    set_disk_flag(key, r, false);
     if (r.pending || r.tier != KVTier::Host || r.host_slot >= 0) return false;
     unlist(r);
     recs_.erase(it);

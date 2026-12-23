@@ -343,7 +343,9 @@ public:
                     PrefixChain* chain = nullptr) const;
 
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
-     * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
+     * cached_groups()[i]. Takes a KV reference on every newly indexed block. `keep` (the request
+     * carried X-Radiance-Cache: retain) marks every entry of the chain and the snapshots on it as
+     * kept, when set_keep() turned keeping on; see expire() and the store's admission. */
     int insert(uint64_t session,
                const std::vector<int32_t>& tokens,
                const std::vector<MMContentKey>& mm,
@@ -351,7 +353,23 @@ public:
                int64_t n_tokens,
                const std::string& label = std::string(),
                int32_t lora_slot = -1,
-               PrefixChain* chain = nullptr);
+               PrefixChain* chain = nullptr,
+               bool keep = false);
+
+    /* ---------------- kept conversations ----------------
+     *
+     * A request may ask for its conversation to be kept (X-Radiance-Cache: retain): an app's
+     * chats, say, beside agent traffic that is not worth keeping. A kept entry or snapshot
+     *   - is first in line for a host copy until the store on disk holds it (IdleTiers::LruKey),
+     *   - is always admitted to the store, and ranks above everything else under its cap,
+     *   - lives --prefix-cache-retain-ttl instead of --prefix-cache-ttl, and once past the latter
+     *     it leaves VRAM and host memory for the disk instead of going (expire()).
+     * The engine turns keeping on only with the store on disk open: without one there is nowhere
+     * to keep a conversation that would not crowd out the rest, and `keep` is ignored. */
+    void set_keep(bool on) { keep_on_ = on; }
+    bool keep_on() const { return keep_on_; }
+    /* Kept publishes so far: the busy flush's "anything new to keep" test. */
+    int64_t keep_publishes() const { return keep_publishes_; }
 
     /* Release up to `n_entries` least recently used entries' KV references; returns how many went.
      * Entries a live sequence also holds are skipped, since releasing them frees nothing. With the
@@ -488,12 +506,16 @@ public:
      *
      * Remove everything no request has used for `ttl_ns`: VRAM entries, host-only entries and
      * snapshots, each returned to its pool. An entry is used by a hit or a publish; a snapshot by
-     * a use of its prefix entry or a lookup handing it out. Nothing is demoted first.
+     * a use of its prefix entry or a lookup handing it out. Nothing is demoted first, except what
+     * is kept (set_keep): a kept entry or snapshot lives `keep_ttl_ns` (at least `ttl_ns`), and
+     * past `ttl_ns` it gives up its VRAM copy for its host copy and its host copy or snapshot slot
+     * for the store on disk, where it is held; one the store has not taken by then goes as any
+     * other would.
      *
      * A hit or publish stamps every block of the chain with one clock, so a prefix is never older
      * than what follows it: conversations expire from the tip inwards and a shared system prompt
      * outlives its readers. Returns how many entries went. */
-    int64_t expire(uint64_t now_ns, uint64_t ttl_ns);
+    int64_t expire(uint64_t now_ns, uint64_t ttl_ns, uint64_t keep_ttl_ns = 0);
 
     /* ---------------- release on request ----------------
      *
@@ -543,9 +565,10 @@ public:
      * resume from, reads them, and reports back. A snapshot the store also holds is demoted to
      * disk rather than retired when the store's slots are wanted. Needs the tiers. */
     int  import_entry(const BlockHash& key, const std::vector<int32_t>& tokens, int64_t depth,
-                      uint8_t n_children, uint64_t used_ns, const PcScore& score = PcScore{});
+                      uint8_t n_children, uint64_t used_ns, const PcScore& score = PcScore{},
+                      bool keep = false);
     int  import_snapshot(const BlockHash& key, int64_t pos, uint64_t session, uint64_t used_ns,
-                         const PcScore& score = PcScore{});
+                         const PcScore& score = PcScore{}, bool keep = false);
     /* The LRFU half-life entries and snapshots are scored with (--prefix-cache-lrfu-half-life-s). */
     void set_lrfu_half_life(double s) { half_s_ = s > 0 ? s : 6 * 3600.0; }
     double lrfu_half_life() const { return half_s_; }
@@ -572,6 +595,7 @@ public:
         bool     disk = false;     /* the store holds the same bytes */
         PcScore  score;
         bool     long_chain = false;   /* on a stored conversation of `long_tokens` or more */
+        bool     keep = false;
     };
     struct PersistSnap {
         BlockHash key;
@@ -581,6 +605,7 @@ public:
         int32_t  slot = -1;        /* the snapshot store slot, or -1 on disk only */
         bool     disk = false;
         PcScore  score;
+        bool     keep = false;
     };
     /* Everything a flush can write: entries with a host copy or a disk record, and committed
      * snapshots. VRAM-only entries (no host copy yet) are left out. */
@@ -614,6 +639,9 @@ public:
         int64_t drops = 0;
         /* Entries and snapshots removed by --prefix-cache-ttl, from any tier. */
         int64_t expired = 0, ckpt_expired = 0;
+        /* Kept entries and snapshots past --prefix-cache-ttl that left VRAM or host memory for
+         * a copy further down instead (expire()). */
+        int64_t keep_demoted = 0;
         /* Entries and snapshots a client released (release_session). */
         int64_t released = 0, ckpt_released = 0;
         /* Blocks plan_compaction moved down (M-15b); nothing is lost by a move. */
@@ -637,6 +665,7 @@ private:
          * stamps it, so the list is in this order and expiry stops at the first entry it keeps. */
         uint64_t used_ns = 0;
         PcScore score;                  /* references: the publish, then every hit */
+        bool keep = false;              /* a kept conversation's (insert's `keep`); never cleared */
         std::list<BlockHash>::iterator lru;
     };
     struct Ckpt {
@@ -654,6 +683,9 @@ private:
         bool      valid = false;
         /* The store on disk holds these bytes; with slot -1 they are only there. */
         bool      disk = false;
+        /* On a kept conversation's chain (insert's `keep`): the store's LRU eviction takes any
+         * other first until the store on disk holds it. */
+        bool      keep = false;
         PcScore   score;                /* references: the save, then every hand-out */
     };
 
@@ -689,7 +721,8 @@ private:
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
      * a second session beside its conversation, two ladders where retention should keep one.
      * The admission's lookup and the publish both call it. */
-    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto) const;
+    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto,
+                   bool keep = false) const;
     /* Take one key out of a session's index entry, and the entry when it empties. */
     void unindex_ckpt(uint64_t session, const BlockHash& key);
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a
@@ -707,6 +740,8 @@ private:
     int  alloc_ck_slot(uint64_t session, int64_t pos, int32_t* slot);
     int64_t ckpt_commits_ = 0;
     double  half_s_ = 6 * 3600.0;
+    bool    keep_on_ = false;
+    int64_t keep_publishes_ = 0;
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;

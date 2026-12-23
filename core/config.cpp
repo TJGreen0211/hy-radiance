@@ -174,6 +174,10 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-retain-ttl", "S", "the same for a conversation whose requests carry\n"
+    "                                    X-Radiance-Cache: retain, which is also always written to\n"
+    "                                    --prefix-cache-dir and kept there first (default 0: as\n"
+    "                                    --prefix-cache-ttl; never shorter)" },
     { "--prefix-cache-dir",   "DIR",    "keep the prefix cache across restarts: written to DIR at a\n"
     "                                    clean stop (and when idle, --prefix-cache-flush-s), read\n"
     "                                    back lazily at the next start. Holds conversation content\n"
@@ -1030,6 +1034,7 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--keep-container-cache"))  { c->keep_container_cache = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-retain-ttl")) { if (!num(0, INT32_MAX, &c->prefix_cache_retain_ttl)) return RAD_E_INVAL; }
         else if (S("--lora")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             const char* eq = std::strchr(v, '=');
@@ -2011,6 +2016,9 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-retain-ttl", [](const Config& c) {
+          return c.prefix_cache_retain_ttl ? num(c.prefix_cache_retain_ttl) + " s"
+                                           : std::string("0 (as --prefix-cache-ttl)"); } },
     { "--prefix-cache-dir",   [](const Config& c) { return or_none(c.prefix_cache_dir, "none (off)"); } },
     { "--prefix-cache-dir-mib", [](const Config& c) {
           return c.prefix_cache_dir_mib ? num(c.prefix_cache_dir_mib) : std::string("0 (the host tier and the checkpoint store)"); } },

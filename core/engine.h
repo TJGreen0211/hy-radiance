@@ -1034,8 +1034,18 @@ private:
     int  pcache_open();
     int64_t pcache_activity() const;
     void pcache_page_in(const Request& req);
-    void pcache_flush(bool final);
+    /* `keep_only`: admit only kept items (PcPolicy::keep_only), the busy server's flush. */
+    void pcache_flush(bool final, bool keep_only = false);
     void pcache_tick(uint64_t now_ns);
+    /* A busy server is never idle long enough for pcache_tick: kept conversations (requests
+     * with X-Radiance-Cache: retain) are written every --prefix-cache-flush-s anyway, and only
+     * they, so the step thread pays for the app's new bytes and not for everything new. */
+    void pcache_busy_tick(uint64_t now_ns);
+    uint64_t pstore_keep_last_ns_ = 0;
+    int64_t  pstore_keep_seen_ = 0;
+    /* --prefix-cache-retain-ttl as it applies: never shorter than --prefix-cache-ttl, and 0
+     * (never) with it. */
+    int64_t keep_ttl_s() const;
     /* --draft-suffix-global-mib's file, in --prefix-cache-dir under its own key. */
     std::string gsuffix_path_, gsuffix_key_;
     uint64_t gsuffix_saved_gen_ = 0;

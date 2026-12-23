@@ -733,7 +733,8 @@ struct PCBinding final : IPrefixCache {
             chain->prompt = (int64_t)r.prompt.size();
             chain->mm = mm_;
         }
-        return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot, chain);
+        return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot, chain,
+                         r.cache_retain);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */

@@ -818,6 +818,10 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+    /* The client asked for this conversation to be kept (X-Radiance-Cache: retain): its prefix
+     * cache entries go to --prefix-cache-dir and live --prefix-cache-retain-ttl
+     * (PrefixCache::insert's `keep`). */
+    bool                 cache_retain = false;
 
     std::string          finish_reason;
     void*                sink = nullptr;      /* the server's per-request stream sink */
@@ -1122,6 +1126,10 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* The same for a kept conversation (a request with X-Radiance-Cache: retain), which is also
+     * always written to --prefix-cache-dir and outranks everything else there. 0 (default): as
+     * --prefix-cache-ttl. Never shorter than it; needs --prefix-cache-dir. */
+    int64_t prefix_cache_retain_ttl = 0;
     /* --prefix-cache-dir: keep the cache across restarts (core/mem/pcstore.h). Written on a clean
      * stop and, every --prefix-cache-flush-s seconds the server is idle with something new, read
      * back lazily at the next start. Empty is off. Needs the host tier (--prefix-cache-mib). */

@@ -643,6 +643,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-retain-ttl", { "259200" } },
         { "--prefix-cache-dir", { "/srv/kv" } }, { "--prefix-cache-dir-mib", { "1024" } },
         { "--prefix-cache-flush-s", { "30" } },
         { "--draft-suffix-global-mib", { "64" } },

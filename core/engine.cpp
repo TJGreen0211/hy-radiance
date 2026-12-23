@@ -1857,6 +1857,7 @@ int Engine::step_loop() {
         arena_collected(b->step, /*latest=*/ahead == nullptr);
         arena_tick(now);
         expire_tick(now);
+        pcache_busy_tick(now);
         drain_completed();
         sched_.publish(/*idle=*/false);
 
@@ -2962,7 +2963,8 @@ void Engine::expire_tick(uint64_t now_ns) {
     PrefixCache& pc = ranks_[0]->prefix;
     if (!pc.enabled()) return;
     const auto lk = sched_.hold();
-    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
+                    (uint64_t)keep_ttl_s() * 1000000000ull);
 }
 
 bool Engine::flush_copies() {

@@ -89,6 +89,9 @@ struct OaiRequest {
     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
      * /sessions. */
     std::string session_label;
+    /* X-Radiance-Cache: retain on the HTTP request (Server::serve): keep this conversation's
+     * cache (Request::cache_retain). */
+    bool cache_retain = false;
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 
@@ -294,6 +297,10 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
  * sets the field's default, so an accepted default is always servable. A field with no bounds
  * takes any value. */
 bool sampler_value_ok(const char* field, double v, std::string* why);
+
+/* Whether an X-Radiance-Cache header value asks for the conversation to be kept: `retain`, in
+ * any case, with surrounding blanks. Anything else, empty included, is the default. */
+bool cache_retain_asked(const std::string& header_value);
 
 struct OaiDeps {
     ITokenizer*       tok = nullptr;

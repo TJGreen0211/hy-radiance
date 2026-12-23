@@ -10011,6 +10011,276 @@ TEST(the_lrfu_score_halves_every_half_life_and_adds_one_a_reference) {
     CHECK_NEAR(s.at(3 * 3600 * 1000, 3600.0), 0.375, 1e-6);
 }
 
+/* ================================================================== kept conversations
+ *
+ * A request carrying X-Radiance-Cache: retain marks its conversation kept (PrefixCache::insert's
+ * `keep`): an app's chats beside agent traffic. A kept entry is first in line for a host copy
+ * until the store on disk holds it, always admitted to the store, and past --prefix-cache-ttl it
+ * leaves VRAM and host memory for the disk instead of going, until --prefix-cache-retain-ttl. */
+
+/* As publish(), for a request that asked for its conversation to be kept. */
+static void publish_kept(Fixture& f, uint64_t id, const std::vector<int32_t>& tokens, int64_t n_tok) {
+    CHECK_OK(f.kv.add_sequence(id));
+    CHECK_OK(f.kv.ensure(id, (int64_t)tokens.size()));
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+    CHECK_OK(f.pc.insert(id, tokens, {}, bt, n_tok, std::string(), -1, nullptr, /*keep=*/true));
+}
+
+/* The host tier is full of entries used more recently than the kept one. Plain LRU holds an older
+ * copy back; a kept one takes the slot of the least valuable entry that is not kept. */
+TEST(a_kept_copy_takes_room_from_entries_not_kept_however_recent) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(2048, 1024)));      /* two slots */
+    t.note_used(bh(1), {1}, 5 * SEC);
+    t.note_used(bh(2), {2}, 6 * SEC);
+    copy_now(t);
+    CHECK(drop_now(t, bh(1)) && drop_now(t, bh(2)));   /* the host tier is full */
+    t.note_used(bh(3), {3}, 1 * SEC, 0, /*keep=*/true);
+    std::vector<TierJob> wb;
+    t.plan_writeback(16, &wb);
+    CHECK_EQ(wb.size(), 0u);                            /* no slot: refused, room asked for */
+    CHECK(t.starved());
+    std::vector<TierJob> drops;
+    t.plan(16, &drops);
+    REQUIRE_EQ(drops.size(), 1u);
+    CHECK(drops[0].kind == TierJob::Kind::DropHost);
+    CHECK(drops[0].key == bh(1));                       /* the oldest of those not kept */
+    t.report(drops[0], true);
+    const auto jobs = copy_now(t);
+    REQUIRE_EQ(jobs.size(), 1u);
+    CHECK(jobs[0].key == bh(3));
+    CHECK(t.droppable(bh(3)));
+    CHECK_EQ(t.stats().held_back, 0ll);
+}
+
+/* The other way round: a newer copy that is not kept never takes the slot of a kept entry the
+ * store does not hold yet. Once the store holds it, losing the host copy loses nothing, so it is
+ * ordered like any other and gives way, becoming a disk record. */
+TEST(a_copy_not_kept_takes_a_kept_entrys_slot_only_once_the_store_holds_it) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(1024, 1024)));      /* one slot */
+    t.note_used(bh(1), {1}, 1 * SEC, 0, /*keep=*/true);
+    copy_now(t);
+    CHECK(drop_now(t, bh(1)));
+    t.note_used(bh(2), {2}, 9 * SEC);
+    std::vector<TierJob> wb;
+    t.plan_writeback(16, &wb);
+    CHECK_EQ(wb.size(), 0u);
+    CHECK(!t.starved());                                /* nothing worth less to drop */
+    CHECK_EQ(t.stats().held_back, 1ll);
+    t.set_disk(bh(1));
+    t.note_used(bh(2), {2}, 10 * SEC);                 /* the next turn asks again */
+    t.plan_writeback(16, &wb);
+    CHECK_EQ(wb.size(), 0u);
+    CHECK(t.starved());
+    std::vector<TierJob> drops;
+    t.plan(16, &drops);
+    REQUIRE_EQ(drops.size(), 1u);
+    CHECK(drops[0].key == bh(1));
+    t.report(drops[0], true);
+    CHECK(t.disk_only(bh(1)));                          /* held on disk, not lost */
+    REQUIRE_EQ(copy_now(t).size(), 1u);
+}
+
+/* A page-in into a full host tier takes the slot of the oldest host copy the store also holds,
+ * and no other; with none it is refused. The tier keeps those copies on a list of their own, so
+ * this is one step however large the tier (it was a walk of the whole tier per entry read). */
+TEST(a_page_in_takes_the_slot_of_the_oldest_stored_copy_and_no_other) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(4 * 1024, 1024)));  /* four slots */
+    for (uint64_t i = 1; i <= 4; ++i) t.note_used(bh(i), {(int32_t)i}, i * SEC);
+    copy_now(t);
+    for (uint64_t i = 1; i <= 4; ++i) CHECK(drop_now(t, bh(i)));
+    t.add_disk(bh(9), 1 * SEC, 0);                     /* a disk record, as an import makes */
+    int32_t s = -1;
+    CHECK_EQ(t.page_in_slot(bh(9), &s), RAD_E_FULL);   /* nothing the store holds to give up */
+    t.set_disk(bh(4));                                  /* the newest, so not the oldest overall */
+    t.set_disk(bh(3));
+    CHECK_OK(t.page_in_slot(bh(9), &s));
+    REQUIRE(s >= 0);
+    t.page_in_done(bh(9), s, true, 20 * SEC);
+    CHECK(t.disk_only(bh(3)));                          /* the oldest stored copy went */
+    for (uint64_t i : { 1ull, 2ull, 4ull }) {
+        IdleTiers::PersistView v;
+        REQUIRE(t.persist_view(bh(i), &v));
+        CHECK(v.host_slot >= 0);
+    }
+    CHECK_EQ(t.stats().to_disk_only, 1ll);
+    /* A stored copy whose flag the store then clears is no longer offered. */
+    CHECK(!t.clear_disk(bh(4)));
+    t.add_disk(bh(8), 1 * SEC, 0);
+    CHECK_OK(t.page_in_slot(bh(8), &s));                /* bh(9), paged in from disk, gives way */
+    t.page_in_done(bh(8), s, true, 21 * SEC);
+    CHECK(t.disk_only(bh(9)));
+    IdleTiers::PersistView v4;
+    REQUIRE(t.persist_view(bh(4), &v4));
+    CHECK(v4.host_slot >= 0);
+}
+
+/* Past the TTL a kept entry the store holds gives up its host copy and stays a disk record; one
+ * not kept goes, and so does a kept one the store never took. Every record past the cutoff is
+ * handled in one walk, so the next finds nothing; past the kept TTL the kept ones go too. */
+TEST(past_the_ttl_a_kept_entry_leaves_host_memory_for_the_disk_and_the_rest_go) {
+    IdleTiers t;
+    CHECK_OK(t.configure(tier_config(8 * 1024, 1024)));
+    t.note_used(bh(1), {1}, 1 * SEC);                   /* not kept, old */
+    t.note_used(bh(2), {2}, 2 * SEC, 0, true);          /* kept, old, stored */
+    t.note_used(bh(3), {3}, 3 * SEC, 0, true);          /* kept, old, never stored */
+    t.note_used(bh(4), {4}, 50 * SEC, 0, true);         /* kept, recent */
+    t.note_used(bh(5), {5}, 50 * SEC);                  /* not kept, recent */
+    copy_now(t);
+    for (uint64_t i = 1; i <= 5; ++i) CHECK(drop_now(t, bh(i)));
+    t.set_disk(bh(2));
+    std::vector<BlockHash> gone;
+    int64_t moved = 0;
+    t.expired_keep(10 * SEC, 0, &gone, &moved);
+    CHECK_EQ(moved, 1ll);
+    CHECK(t.disk_only(bh(2)));
+    REQUIRE_EQ(gone.size(), 2u);
+    CHECK(std::find(gone.begin(), gone.end(), bh(1)) != gone.end());
+    CHECK(std::find(gone.begin(), gone.end(), bh(3)) != gone.end());
+    for (const BlockHash& h : gone) t.forget(h);
+    gone.clear();
+    t.expired_keep(10 * SEC, 0, &gone, &moved);
+    CHECK(gone.empty());
+    CHECK_EQ(moved, 0ll);
+    t.expired_keep(60 * SEC, 55 * SEC, &gone, &moved);
+    CHECK_EQ(gone.size(), 2u);                          /* bh(4) and bh(5) */
+    CHECK_EQ(moved, 0ll);
+}
+
+/* A busy server flushes only what is kept: the kept conversation's entries and snapshot are
+ * written, a long conversation an idle flush would admit is not, until the idle flush. */
+TEST(a_busy_flush_writes_the_kept_conversation_and_nothing_else) {
+    const std::string dir = radtest::tmp_path("pcache_keep_busy");
+    (void)std::system(("rm -rf '" + dir + "'").c_str());
+    TierFixture x;
+    CHECK_OK(x.build(true, 4));
+    x.f.pc.set_keep(true);
+    const auto a = tok_run(1000, 336), b = tok_run(5000, 336);
+    const auto ka = chain_of(a), kb = chain_of(b);
+    (void)ckpt_at(x.f, 1, ka, 320);                     /* the publish marks it kept */
+    publish_kept(x.f, 1, a, 320);
+    publish(x.f, 2, b, 320);
+    (void)ckpt_at(x.f, 2, kb, 320);
+    x.f.kv.free_sequence(1);
+    x.f.kv.free_sequence(2);
+    (void)copy_now(x.t);
+    CHECK_EQ(x.f.pc.keep_publishes(), 1ll);
+    PrefixStore st;
+    CHECK_OK(st.open(store_cfg(dir, x)));
+    PcPolicy busy = idle_flush(/*long_tokens=*/320);    /* b is long enough for an idle flush */
+    busy.keep_only = true;
+    PcFlush f;
+    CHECK_OK(pc_flush_cache(x.f.pc, x.t, &x.f.ck, st, busy, &f));
+    CHECK_EQ(f.written_items, 21ll);                    /* a's 20 entries and its snapshot */
+    CHECK(st.has_entry(ka[0]) && st.has_entry(ka[19]) && st.has_snap(ka[19]));
+    CHECK(!st.has_entry(kb[0]) && !st.has_snap(kb[19]));
+    PcFlush g;
+    CHECK_OK(pc_flush_cache(x.f.pc, x.t, &x.f.ck, st, idle_flush(320), &g));
+    CHECK_EQ(g.written_items, 21ll);                    /* now b, by the usual rules */
+    /* An idle flush that would admit nothing still writes what is kept. */
+    TierFixture y;
+    CHECK_OK(y.build(true, 4));
+    y.f.pc.set_keep(true);
+    publish_kept(y.f, 3, a, 320);
+    y.f.kv.free_sequence(3);
+    (void)copy_now(y.t);
+    const std::string dir2 = dir + "_idle";
+    (void)std::system(("rm -rf '" + dir2 + "'").c_str());
+    PrefixStore s2;
+    CHECK_OK(s2.open(store_cfg(dir2, y)));
+    PcFlush h;
+    CHECK_OK(pc_flush_cache(y.f.pc, y.t, &y.f.ck, s2, idle_flush(), &h));
+    CHECK_EQ(h.written_items, 20ll);
+    CHECK_EQ(h.rejected, 0ll);
+}
+
+/* Without set_keep (no store on disk), `keep` changes nothing: the entries are not marked. */
+TEST(keep_is_ignored_while_keeping_is_off) {
+    const std::string dir = radtest::tmp_path("pcache_keep_off");
+    (void)std::system(("rm -rf '" + dir + "'").c_str());
+    TierFixture x;
+    CHECK_OK(x.build(true, 4));
+    const auto a = tok_run(1000, 336);
+    publish_kept(x.f, 1, a, 320);
+    x.f.kv.free_sequence(1);
+    (void)copy_now(x.t);
+    CHECK_EQ(x.f.pc.keep_publishes(), 0ll);
+    PrefixStore st;
+    CHECK_OK(st.open(store_cfg(dir, x)));
+    PcFlush f;
+    CHECK_OK(pc_flush_cache(x.f.pc, x.t, &x.f.ck, st, idle_flush(), &f));
+    CHECK_EQ(f.written_items, 0ll);
+}
+
+/* Past --prefix-cache-ttl a kept conversation the store holds leaves VRAM, host memory and its
+ * snapshot slot, and is held on disk; its next turn pages it back whole, snapshot included. A
+ * conversation that is not kept is gone. */
+TEST(past_the_ttl_a_kept_conversation_is_held_on_disk_and_pages_back) {
+    const std::string dir = radtest::tmp_path("pcache_keep_ttl");
+    (void)std::system(("rm -rf '" + dir + "'").c_str());
+    TierFixture x;
+    CHECK_OK(x.build(true, 4));
+    x.f.pc.set_keep(true);
+    const auto a = tok_run(1000, 336), b = tok_run(5000, 336);
+    const auto ka = chain_of(a), kb = chain_of(b);
+    (void)ckpt_at(x.f, 1, ka, 320);
+    publish_kept(x.f, 1, a, 320);
+    (void)ckpt_at(x.f, 2, kb, 320);
+    publish(x.f, 2, b, 320);
+    x.f.kv.free_sequence(1);
+    x.f.kv.free_sequence(2);
+    (void)copy_now(x.t);
+    PrefixStore st;
+    CHECK_OK(st.open(store_cfg(dir, x)));
+    PcFlush f;
+    CHECK_OK(pc_flush_cache(x.f.pc, x.t, &x.f.ck, st, all_admit(), &f));
+    CHECK_EQ(f.written_items, 42ll);
+    const uint64_t hour = 3600 * SEC;
+    x.f.pc.begin_step();
+    const int64_t gone = x.f.pc.expire(rad_mono_ns() + 2 * hour, hour, 72 * hour);
+    CHECK_EQ(gone, 20ll);                               /* b's entries */
+    CHECK_EQ(x.f.pc.resident(), 0ll);                   /* nothing left in VRAM */
+    for (const BlockHash& k : ka) CHECK(x.t.disk_only(k));
+    CHECK_EQ(x.t.arena().used_slots(), 0ll);            /* nor in host memory */
+    CHECK(x.f.pc.stats().keep_demoted > 0);
+    CHECK(x.f.pc.restorable_from(b, {}).empty());
+    PcPageIn r;
+    CHECK_OK(pc_page_in(x.f.pc, x.t, &x.f.ck, st, a, {}, &r));
+    CHECK_EQ(r.entries, 20ll);
+    CHECK(r.snap);
+    CHECK_EQ(x.f.pc.restorable_from(a, {}).size(), 20u);
+    /* Past the kept TTL as well, it goes. */
+    x.f.pc.begin_step();
+    (void)x.f.pc.expire(rad_mono_ns() + 80 * hour, hour, 72 * hour);
+    CHECK(x.f.pc.restorable_from(a, {}).empty());
+}
+
+/* A full snapshot store evicts the least recently used snapshot, but a kept one the store on disk
+ * does not hold yet only when nothing else can go: the older kept snapshot stays, the newer
+ * agent's one goes. */
+TEST(a_full_snapshot_store_takes_any_other_before_a_kept_one_the_disk_lacks) {
+    TierFixture x;
+    CHECK_OK(x.build(true, /*ckpt_slots=*/2));
+    x.f.pc.set_keep(true);
+    const auto a = tok_run(1000, 336), b = tok_run(5000, 336), c = tok_run(9000, 336);
+    const auto ka = chain_of(a), kb = chain_of(b), kc = chain_of(c);
+    (void)ckpt_at(x.f, 1, ka, 320);
+    publish_kept(x.f, 1, a, 320);
+    x.f.pc.begin_step();
+    (void)ckpt_at(x.f, 2, kb, 320);
+    publish(x.f, 2, b, 320);
+    x.f.pc.begin_step();
+    (void)ckpt_at(x.f, 3, kc, 320);                     /* the store is full: one must go */
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_linear_tokens, 320);
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.lookup(b, {}).n_linear_tokens, 0);
+}
+
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND

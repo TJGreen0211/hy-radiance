@@ -62,6 +62,7 @@ struct PcEntry {
     int64_t used_ms = 0;          /* unix ms of the last use */
     PcScore score;
     PcLoc   loc;
+    bool    keep = false;         /* a kept conversation's (PrefixCache::set_keep) */
 };
 
 /* One linear-state / window snapshot on disk. `group` is the session the snapshots were indexed
@@ -73,6 +74,7 @@ struct PcSnap {
     int64_t  used_ms = 0;
     PcScore  score;
     PcLoc    loc;
+    bool     keep = false;
 };
 
 /* A flush's input: one live item of the cache, most valuable first within its kind. `bytes` is
@@ -94,6 +96,7 @@ struct PcPut {
     /* Write it if it is not on disk yet. False leaves a new item off disk (admission control);
      * one the index already holds with these bytes stays either way. */
     bool admit = true;
+    bool keep = false;            /* recorded in the index, so a restart keeps it kept */
 };
 
 /* What one flush may do. */
@@ -128,6 +131,7 @@ public:
         int64_t block_tokens = 0;
         int64_t cap_bytes = 0;        /* live payload bytes, 0 unbounded */
         int64_t ttl_s = 0;            /* items unused longer are not loaded, 0 keeps all */
+        int64_t keep_ttl_s = 0;       /* the same for kept items; at most ttl_s's reach is moot */
     };
     ~PrefixStore();
     /* Opens (creating) the directory and loads a valid index of this key. Leftover temporary
@@ -176,8 +180,9 @@ public:
 private:
     struct Seg { int64_t bytes = 0; int fd = -1; };
     struct EMeta { std::vector<int32_t> tokens; int64_t depth = 0; uint8_t n_children = 0;
-                   int64_t used_ms = 0; PcScore score; PcLoc loc; };
-    struct SMeta { int64_t pos = 0; uint64_t group = 0; int64_t used_ms = 0; PcScore score; PcLoc loc; };
+                   int64_t used_ms = 0; PcScore score; PcLoc loc; bool keep = false; };
+    struct SMeta { int64_t pos = 0; uint64_t group = 0; int64_t used_ms = 0; PcScore score; PcLoc loc;
+                   bool keep = false; };
 
     int  load_index();
     int  write_index(const std::unordered_map<BlockHash, EMeta, BlockHashHash>& e,
@@ -218,10 +223,17 @@ class HostArena;
  * `active_s`, so the conversations in progress resume. */
 struct PcPolicy {
     int64_t ttl_s = 0;
+    /* Kept items (PrefixCache::set_keep): unused longer than this they leave, as ttl_s does for
+     * the rest; below ttl_s it is ttl_s. They are always admitted, and rank above every other
+     * item of their kind, so a cap takes everything else first. */
+    int64_t keep_ttl_s = 0;
     double  half_s = 6 * 3600.0;
     int64_t active_s = 3600;      /* 0: the stop admits nothing extra */
     int64_t long_tokens = 32768;  /* 0: no length rule */
     bool    final = false;
+    /* Admit only kept items: the flush a busy server runs for them (Engine::pcache_busy_tick),
+     * which writes the app's few new bytes without the rest of what an idle flush would. */
+    bool    keep_only = false;
     PcFlushOpts opts;
 };
 

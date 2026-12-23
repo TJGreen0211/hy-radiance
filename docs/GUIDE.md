@@ -2291,6 +2291,24 @@ whichever tier holds it (VRAM blocks to the pool, host slot to the arena, snapsh
 hit or a new turn counts as a use, and a system prompt shared by several conversations stays while
 any of them is used.
 
+**Kept conversations.** A request with the header `X-Radiance-Cache: retain` (the word in any case)
+marks its conversation kept: an app's chats, say, beside agent traffic that is not worth keeping;
+a reverse proxy can add the header for one route or for requests without an API key. It needs
+`prefix-cache-dir`, and without it the header is ignored. A kept conversation
+
+- gets a host copy before anything else does: a full host tier gives up the least valuable entry
+  that is not kept, however recent, until the store on disk holds the kept one;
+- is always written to `prefix-cache-dir`, whatever the admission rules, and comes first under
+  `prefix-cache-dir-mib`. A busy server, never idle long enough for its idle flush, still writes
+  what is kept (and only that) every `prefix-cache-flush-s`;
+- its snapshots are the last a full snapshot store gives up until the disk holds them;
+- lives `prefix-cache-retain-ttl` seconds unused (default 0: as `prefix-cache-ttl`; never
+  shorter), in the index across restarts too. Past `prefix-cache-ttl` it leaves VRAM, host memory
+  and its snapshot slot for the disk instead of going, so it costs memory only while it is in use,
+  and its next turn reads it back in seconds rather than prefilling it.
+
+The request's log line ends with `cache=retain`.
+
 A client that knows a conversation is dead need not wait for the TTL: `DELETE /sessions/<label>`
 forgets it now, with `<label>` the `session_id` (or Anthropic `metadata.user_id`) its requests
 carried, or `DELETE /sessions?id=<id>` by the engine id `GET /sessions` lists (`?label=` works for

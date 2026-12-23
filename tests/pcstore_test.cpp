@@ -330,4 +330,56 @@ TEST(a_new_item_not_admitted_stays_off_disk_and_a_stored_one_stays_on) {
     CHECK(!s.has_entry(a[1].key));
 }
 
+/* A kept item (PcPut::keep) keeps its mark across a reopen and is loaded under its own TTL: two
+ * hours unused, the kept items come back and the rest are past --prefix-cache-ttl. */
+TEST(a_kept_item_keeps_its_mark_and_its_own_ttl_across_a_reopen) {
+    const std::string dir = fresh_dir("pcs_keep_ttl");
+    PrefixStore::Config c = cfg_of(dir);
+    std::vector<Item> v;
+    for (uint64_t i = 0; i < 4; ++i) v.push_back(make(i, EB));
+    std::vector<Item> sv;
+    for (uint64_t i = 10; i < 12; ++i) sv.push_back(make(i, SB));
+    {
+        PrefixStore st;
+        CHECK_OK(st.open(c));
+        std::vector<PcPut> pe = puts_of(v, false), ps = puts_of(sv, true);
+        const int64_t then = pc_unix_ms() - 2 * 3600 * 1000;
+        for (size_t i = 0; i < pe.size(); ++i) { pe[i].used_ms = then; pe[i].keep = i % 2 == 0; }
+        for (size_t i = 0; i < ps.size(); ++i) { ps[i].used_ms = then; ps[i].keep = i == 0; }
+        PcFlush f;
+        CHECK_OK(st.flush(pe, ps, &f));
+        CHECK_EQ(f.written_items, 6ll);
+    }
+    c.ttl_s = 3600;
+    c.keep_ttl_s = 3 * 86400;
+    PrefixStore st;
+    CHECK_OK(st.open(c));
+    CHECK_EQ(st.n_entries(), 2ll);
+    CHECK(st.has_entry(bh(0)) && st.has_entry(bh(2)));
+    CHECK_EQ(st.n_snaps(), 1ll);
+    CHECK(st.has_snap(bh(10)));
+    for (const PcEntry& e : st.loaded_entries()) CHECK(e.keep);
+    for (const PcSnap& s : st.loaded_snaps()) CHECK(s.keep);
+}
+
+/* Under the cap kept items go in first, whatever the others' scores. */
+TEST(the_cap_takes_kept_items_before_any_other) {
+    const std::string dir = fresh_dir("pcs_keep_cap");
+    PrefixStore::Config c = cfg_of(dir);
+    c.cap_bytes = 2 * EB;
+    PrefixStore st;
+    CHECK_OK(st.open(c));
+    std::vector<Item> v;
+    for (uint64_t i = 0; i < 3; ++i) v.push_back(make(i, EB));
+    std::vector<PcPut> pe = puts_of(v, false);
+    pe[2].keep = true;                                  /* last in the list, as the least valuable */
+    PcFlush f;
+    CHECK_OK(st.flush(pe, {}, &f));
+    CHECK(st.has_entry(bh(2)));
+    CHECK(st.has_entry(bh(0)));
+    CHECK(!st.has_entry(bh(1)));
+    CHECK_EQ(f.dropped, 1ll);
+}
+
+
 RAD_TEST_MAIN()

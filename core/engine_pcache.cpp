@@ -185,8 +185,18 @@ std::string Engine::pcache_key_text() {
     return s;
 }
 
+int64_t Engine::keep_ttl_s() const {
+    if (cfg_.prefix_cache_ttl <= 0) return 0;
+    return std::max(cfg_.prefix_cache_ttl, cfg_.prefix_cache_retain_ttl);
+}
+
 int Engine::pcache_open() {
-    if (cfg_.prefix_cache_dir.empty()) return RAD_OK;
+    if (cfg_.prefix_cache_dir.empty()) {
+        if (cfg_.prefix_cache_retain_ttl > 0)
+            RAD_WARN("--prefix-cache-retain-ttl needs --prefix-cache-dir: X-Radiance-Cache: retain "
+                     "is ignored");
+        return RAD_OK;
+    }
     Rank& lead = *ranks_[0];
     PrefixCache& pc = lead.prefix;
     const char* why = !cfg_.prefix_cache || !pc.enabled() ? "prefix caching is off"
@@ -213,12 +223,18 @@ int Engine::pcache_open() {
                       ? cfg_.prefix_cache_dir_mib << 20
                       : lead.tiers.arena().cap_bytes() + (ck_store_.enabled() ? ck_store_.cap_bytes() : 0);
     c.ttl_s = cfg_.prefix_cache_ttl;
+    c.keep_ttl_s = keep_ttl_s();
     const double key_s = (double)(rad_mono_ns() - tk) * 1e-9;
     if (const int rc = st->open(c); rc < 0) {
         RAD_WARN("--prefix-cache-dir %s: the store did not open (%s); off",
                  cfg_.prefix_cache_dir.c_str(), rad_strerror(rc));
         return RAD_OK;
     }
+    /* Before the import, which marks what the store kept. */
+    pc.set_keep(true);
+    RAD_INFO("prefix store: a conversation whose requests carry X-Radiance-Cache: retain is kept "
+             "%lld s (other conversations %lld s), always written to disk and kept there first",
+             (long long)keep_ttl_s(), (long long)cfg_.prefix_cache_ttl);
     const uint64_t t0 = rad_mono_ns();
     int64_t ns = 0;
     const int64_t ne = pc_import(pc, *st, &ns);
@@ -230,8 +246,9 @@ int Engine::pcache_open() {
                  ? fmt(" and when idle every %lld s", (long long)cfg_.prefix_cache_flush_s).c_str()
                  : "");
     pstore_ = std::move(st);
-    pstore_last_ns_ = rad_mono_ns();
+    pstore_last_ns_ = pstore_keep_last_ns_ = rad_mono_ns();
     pstore_seen_ = pcache_activity();
+    pstore_keep_seen_ = pc.keep_publishes();
     pstore_bucket_ = (double)cfg_.prefix_cache_dir_write_mib_per_hour * (1 << 20);
     pstore_bucket_ns_ = pstore_compact_ns_ = rad_mono_ns();
     pstore_m_.loaded = ne;
@@ -273,7 +290,7 @@ void Engine::pcache_page_in(const Request& req) {
                  r.failed ? fmt("; %lld failed and were dropped", (long long)r.failed).c_str() : "");
 }
 
-void Engine::pcache_flush(bool final) {
+void Engine::pcache_flush(bool final, bool keep_only) {
     if (!pstore_) return;
     Rank& lead = *ranks_[0];
     const uint64_t t0 = rad_mono_ns();
@@ -298,6 +315,8 @@ void Engine::pcache_flush(bool final) {
     pol.half_s = (double)cfg_.prefix_cache_lrfu_half_life_s;
     pol.active_s = cfg_.prefix_cache_dir_active_s;
     pol.long_tokens = cfg_.prefix_cache_dir_long_tokens;
+    pol.keep_ttl_s = keep_ttl_s();
+    pol.keep_only = keep_only && !final;
     pol.final = final;
     /* The stop writes what it admits whatever the budget; an idle flush only what it allows. */
     pol.opts.write_budget = final || cap <= 0 ? -1 : (int64_t)std::max(0.0, pstore_bucket_);
@@ -310,8 +329,13 @@ void Engine::pcache_flush(bool final) {
         rc = pc_flush_cache(lead.prefix, lead.tiers, ck_store_.enabled() ? &ck_store_ : nullptr,
                             *pstore_, pol, &f);
     }
-    pstore_last_ns_ = rad_mono_ns();
-    pstore_seen_ = pcache_activity();
+    /* Every flush admits what is kept; only a full one has written everything else. */
+    pstore_keep_last_ns_ = rad_mono_ns();
+    pstore_keep_seen_ = lead.prefix.keep_publishes();
+    if (!pol.keep_only) {
+        pstore_last_ns_ = pstore_keep_last_ns_;
+        pstore_seen_ = pcache_activity();
+    }
     if (rc < 0) return;   /* the store said why */
     if (cap > 0) pstore_bucket_ -= (double)f.written_bytes;
     if (f.compacted) { pstore_compact_ns_ = now; ++pstore_m_.compactions; }
@@ -326,14 +350,16 @@ void Engine::pcache_flush(bool final) {
     }
     if (final || f.written_items > 0 || f.segs_deleted > 0)
         RAD_INFO("prefix store: %s: wrote %lld item(s), %s, in %.2f s%s; it holds %lld item(s), "
-                 "%s live, %s on disk%s%s", final ? "at stop" : "idle flush",
+                 "%s live, %s on disk%s%s",
+                 final ? "at stop" : pol.keep_only ? "busy flush (kept only)" : "idle flush",
                  (long long)f.written_items, humanb(f.written_bytes).c_str(), f.secs,
                  final ? fmt(" (copies landed in %.2f s first)", land_s).c_str() : "",
                  (long long)f.kept_items, humanb(f.live_bytes).c_str(),
                  humanb(pstore_->disk_bytes()).c_str(),
                  f.compacted ? ", compacted" : "",
                  f.dropped ? fmt(", %lld left out by the cap", (long long)f.dropped).c_str() : "");
-    if (f.rejected || f.deferred)
+    /* A busy flush leaves out everything not kept by design; that is no news. */
+    if ((f.rejected && !pol.keep_only) || f.deferred)
         RAD_INFO("prefix store: %lld new item(s) not admitted (not reused, not a long "
                  "conversation%s), %lld left for later by the write budget",
                  (long long)f.rejected, final ? ", not in use lately" : "", (long long)f.deferred);
@@ -418,6 +444,16 @@ void Engine::pcache_tick(uint64_t now_ns) {
     /* Copies still on their way are written by the next tick. */
     if (pump_ && !pump_->copy.empty()) return;
     pcache_flush(false);
+}
+
+void Engine::pcache_busy_tick(uint64_t now_ns) {
+    if (!pstore_ || cfg_.prefix_cache_flush_s <= 0) return;
+    const PrefixCache& pc = ranks_[0]->prefix;
+    if (!pc.keep_on()) return;
+    if (now_ns - pstore_keep_last_ns_ < (uint64_t)cfg_.prefix_cache_flush_s * 1000000000ull) return;
+    if (pc.keep_publishes() == pstore_keep_seen_) { pstore_keep_last_ns_ = now_ns; return; }
+    if (pump_ && !pump_->copy.empty()) return;
+    pcache_flush(false, /*keep_only=*/true);
 }
 
 }  /* namespace rad */

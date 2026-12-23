@@ -26,7 +26,7 @@ namespace {
 constexpr char kSegMagic[8] = { 'R', 'A', 'D', 'P', 'C', 'S', 'G', '1' };
 constexpr char kIdxMagic[8] = { 'R', 'A', 'D', 'P', 'C', 'I', 'X', '1' };
 constexpr char kEndMagic[8] = { 'R', 'A', 'D', 'P', 'C', 'E', 'N', 'D' };
-constexpr uint32_t kVersion = 2;   /* 2: LRFU scores in the index */
+constexpr uint32_t kVersion = 3;   /* 2: LRFU scores in the index; 3: the keep mark */
 constexpr int64_t kSegHeader = 64;
 constexpr int64_t kMiB = (int64_t)1 << 20;
 
@@ -300,6 +300,8 @@ int PrefixStore::load_index() {
         good[kv.first] = ok;
     }
     const int64_t cut_ms = cfg_.ttl_s > 0 ? now_ms() - cfg_.ttl_s * 1000 : INT64_MIN;
+    const int64_t keep_cut_ms = cfg_.ttl_s <= 0 || cfg_.keep_ttl_s <= cfg_.ttl_s
+                                    ? cut_ms : now_ms() - cfg_.keep_ttl_s * 1000;
     auto fits = [&](const PcLoc& l, int64_t n) {
         auto g = good.find(l.seg);
         return g != good.end() && g->second && (int64_t)l.off >= kSegHeader &&
@@ -312,13 +314,14 @@ int PrefixStore::load_index() {
         e.loc.seg = r.get<uint32_t>(); e.loc.off = r.get<uint64_t>(); e.loc.sum = r.get<uint64_t>();
         e.depth = r.get<int64_t>(); e.n_children = r.get<uint8_t>(); e.used_ms = r.get<int64_t>();
         e.score.crf = r.get<float>(); e.score.at_ms = r.get<int64_t>(); e.score.hits = r.get<uint32_t>();
+        e.keep = r.get<uint8_t>() != 0;
         const char* t = r.take((size_t)cfg_.block_tokens * 4);
         if (r.bad || !t) break;
         e.tokens.resize((size_t)cfg_.block_tokens);
         std::memcpy(e.tokens.data(), t, (size_t)cfg_.block_tokens * 4);
         if (!fits(e.loc, cfg_.entry_bytes)) continue;
-        if (e.used_ms < cut_ms) { ++expired; continue; }
-        EMeta m{ e.tokens, e.depth, e.n_children, e.used_ms, e.score, e.loc };
+        if (e.used_ms < (e.keep ? keep_cut_ms : cut_ms)) { ++expired; continue; }
+        EMeta m{ e.tokens, e.depth, e.n_children, e.used_ms, e.score, e.loc, e.keep };
         ents_[e.key] = std::move(m);
         load_e_.push_back(std::move(e));
     }
@@ -328,10 +331,11 @@ int PrefixStore::load_index() {
         s.loc.seg = r.get<uint32_t>(); s.loc.off = r.get<uint64_t>(); s.loc.sum = r.get<uint64_t>();
         s.pos = r.get<int64_t>(); s.group = r.get<uint64_t>(); s.used_ms = r.get<int64_t>();
         s.score.crf = r.get<float>(); s.score.at_ms = r.get<int64_t>(); s.score.hits = r.get<uint32_t>();
+        s.keep = r.get<uint8_t>() != 0;
         if (r.bad) break;
         if (cfg_.snap_bytes <= 0 || !fits(s.loc, cfg_.snap_bytes)) continue;
-        if (s.used_ms < cut_ms) { ++expired; continue; }
-        snaps_[s.key] = SMeta{ s.pos, s.group, s.used_ms, s.score, s.loc };
+        if (s.used_ms < (s.keep ? keep_cut_ms : cut_ms)) { ++expired; continue; }
+        snaps_[s.key] = SMeta{ s.pos, s.group, s.used_ms, s.score, s.loc, s.keep };
         load_s_.push_back(s);
     }
     if (r.bad) {
@@ -457,8 +461,8 @@ int PrefixStore::write_index(const std::unordered_map<BlockHash, EMeta, BlockHas
                              const std::unordered_map<BlockHash, SMeta, BlockHashHash>& s,
                              const std::unordered_map<uint32_t, Seg>& segs, uint32_t next_seg) {
     std::string b;
-    b.reserve(256 + cfg_.key_text.size() + e.size() * (69 + (size_t)cfg_.block_tokens * 4) +
-              s.size() * 76 + segs.size() * 12);
+    b.reserve(256 + cfg_.key_text.size() + e.size() * (70 + (size_t)cfg_.block_tokens * 4) +
+              s.size() * 77 + segs.size() * 12);
     b.append(kIdxMagic, 8);
     put(b, kVersion);
     put(b, (uint32_t)cfg_.key_text.size());
@@ -474,6 +478,7 @@ int PrefixStore::write_index(const std::unordered_map<BlockHash, EMeta, BlockHas
         put(b, kv.second.loc.seg); put(b, kv.second.loc.off); put(b, kv.second.loc.sum);
         put(b, kv.second.depth); put(b, kv.second.n_children); put(b, kv.second.used_ms);
         put(b, kv.second.score.crf); put(b, kv.second.score.at_ms); put(b, kv.second.score.hits);
+        put(b, (uint8_t)(kv.second.keep ? 1 : 0));
         b.append(reinterpret_cast<const char*>(kv.second.tokens.data()), (size_t)cfg_.block_tokens * 4);
     }
     for (const auto& kv : s) {
@@ -481,6 +486,7 @@ int PrefixStore::write_index(const std::unordered_map<BlockHash, EMeta, BlockHas
         put(b, kv.second.loc.seg); put(b, kv.second.loc.off); put(b, kv.second.loc.sum);
         put(b, kv.second.pos); put(b, kv.second.group); put(b, kv.second.used_ms);
         put(b, kv.second.score.crf); put(b, kv.second.score.at_ms); put(b, kv.second.score.hits);
+        put(b, (uint8_t)(kv.second.keep ? 1 : 0));
     }
     put(b, pc_checksum(b.data(), (int64_t)b.size()));
     b.append(kEndMagic, 8);
@@ -520,13 +526,16 @@ int PrefixStore::flush(const std::vector<PcPut>& ents, const std::vector<PcPut>&
         if (budget_left >= 0) budget_left -= n;
         return true;
     };
-    /* Snapshots first in the cap: one is worth thousands of entries' prefill on a hybrid. Each
-     * kind arrives most valuable first, so a full cap leaves out the lowest LRFU scores. */
+    /* Kept items first in the cap, then the rest; within each, snapshots first: one is worth
+     * thousands of entries' prefill on a hybrid. Each kind arrives most valuable first, so a full
+     * cap leaves out the lowest LRFU scores of what is not kept. */
+    for (const bool kept : { true, false }) {
     for (const PcPut& p : snaps) {
+        if (p.keep != kept) continue;
         if (sb <= 0 || ns.count(p.key)) continue;
         if (cfg_.cap_bytes > 0 && live + sb > cfg_.cap_bytes) { ++res.dropped; continue; }
         auto old = snaps_.find(p.key);
-        SMeta m{ p.pos, p.group, p.used_ms, p.score, {} };
+        SMeta m{ p.pos, p.group, p.used_ms, p.score, {}, p.keep };
         if (!p.bytes) {
             if (old == snaps_.end()) { ++res.dropped; continue; }
             m.loc = old->second.loc;
@@ -540,11 +549,13 @@ int PrefixStore::flush(const std::vector<PcPut>& ents, const std::vector<PcPut>&
         live += sb;
     }
     for (const PcPut& p : ents) {
+        if (p.keep != kept) continue;
         if (ne.count(p.key)) continue;
         if (cfg_.cap_bytes > 0 && live + eb > cfg_.cap_bytes) { ++res.dropped; continue; }
         auto old = ents_.find(p.key);
         EMeta m;
         m.depth = p.depth; m.n_children = p.n_children; m.used_ms = p.used_ms; m.score = p.score;
+        m.keep = p.keep;
         if (!p.bytes) {
             if (old == ents_.end()) { ++res.dropped; continue; }
             m.tokens = old->second.tokens;
@@ -558,6 +569,7 @@ int PrefixStore::flush(const std::vector<PcPut>& ents, const std::vector<PcPut>&
         }
         ne[p.key] = std::move(m);
         live += eb;
+    }
     }
 
     /* Compaction: dead bytes past the live ones (and past 256 MiB) rewrite everything. */
@@ -745,20 +757,27 @@ int pc_flush_cache(PrefixCache& pc, IdleTiers& t, const HostArena* ck, PrefixSto
     const int64_t unix_ms = now_ms();
     const uint64_t cut = pol.ttl_s > 0 && mono > (uint64_t)pol.ttl_s * 1000000000ull
                              ? mono - (uint64_t)pol.ttl_s * 1000000000ull : 0;
+    /* Kept items: their own TTL, never shorter than the rest's. */
+    const uint64_t keep_cut = pol.ttl_s <= 0 || pol.keep_ttl_s <= pol.ttl_s ? cut
+                              : mono > (uint64_t)pol.keep_ttl_s * 1000000000ull
+                                  ? mono - (uint64_t)pol.keep_ttl_s * 1000000000ull : 0;
     const uint64_t active = pol.final && pol.active_s > 0 && mono > (uint64_t)pol.active_s * 1000000000ull
                                 ? mono - (uint64_t)pol.active_s * 1000000000ull
                                 : (pol.final && pol.active_s > 0 ? 1 : UINT64_MAX);
-    /* Most valuable first: the LRFU score now, and among equals the chain's start first. */
+    /* Most valuable first: kept items, then the LRFU score now, and among equals the chain's
+     * start first. */
     const double h = pol.half_s;
     std::sort(ents.begin(), ents.end(), [&](const auto& a, const auto& b) {
+        if (a.keep != b.keep) return a.keep;
         const float sa = a.score.at(unix_ms, h), sb = b.score.at(unix_ms, h);
         return sa != sb ? sa > sb : a.depth < b.depth; });
     std::sort(snaps.begin(), snaps.end(), [&](const auto& a, const auto& b) {
+        if (a.keep != b.keep) return a.keep;
         return a.score.at(unix_ms, h) > b.score.at(unix_ms, h); });
     std::vector<PcPut> pe, ps;
     pe.reserve(ents.size());
     for (const auto& e : ents) {
-        if (e.used_ns < cut) continue;
+        if (e.used_ns < (e.keep ? keep_cut : cut)) continue;
         PcPut p;
         p.key = e.key;
         p.bytes = e.host_slot >= 0 ? t.host_ptr(e.host_slot) : nullptr;
@@ -768,12 +787,13 @@ int pc_flush_cache(PrefixCache& pc, IdleTiers& t, const HostArena* ck, PrefixSto
         p.n_children = e.n_children;
         p.used_ms = mono_to_unix_ms(e.used_ns, mono, unix_ms);
         p.score = e.score;
-        /* Earned: reused, on a long conversation, or (at a stop) in use lately. */
-        p.admit = e.score.hits > 0 || e.long_chain || e.used_ns >= active;
+        /* Earned: kept, reused, on a long conversation, or (at a stop) in use lately. */
+        p.keep = e.keep;
+        p.admit = e.keep || (!pol.keep_only && (e.score.hits > 0 || e.long_chain || e.used_ns >= active));
         pe.push_back(p);
     }
     for (const auto& s : snaps) {
-        if (s.used_ns < cut) continue;
+        if (s.used_ns < (s.keep ? keep_cut : cut)) continue;
         PcPut p;
         p.key = s.key;
         p.bytes = s.slot >= 0 && ck && ck->enabled() ? ck->at(s.slot) : nullptr;
@@ -783,8 +803,10 @@ int pc_flush_cache(PrefixCache& pc, IdleTiers& t, const HostArena* ck, PrefixSto
         p.group = s.session;
         p.used_ms = mono_to_unix_ms(s.used_ns, mono, unix_ms);
         p.score = s.score;
-        p.admit = s.score.hits > 0 || (pol.long_tokens > 0 && s.pos >= pol.long_tokens) ||
-                  s.used_ns >= active;
+        p.keep = s.keep;
+        p.admit = s.keep || (!pol.keep_only && (s.score.hits > 0 ||
+                                                (pol.long_tokens > 0 && s.pos >= pol.long_tokens) ||
+                                                s.used_ns >= active));
         ps.push_back(p);
     }
     PcFlush f;
@@ -807,7 +829,7 @@ int64_t pc_import(PrefixCache& pc, PrefixStore& st, int64_t* snaps) {
     int64_t n = 0, k = 0;
     for (const PcEntry& e : st.loaded_entries())
         if (pc.import_entry(e.key, e.tokens, e.depth, e.n_children,
-                            unix_ms_to_mono(e.used_ms, mono, unix_ms), e.score) == RAD_OK) ++n;
+                            unix_ms_to_mono(e.used_ms, mono, unix_ms), e.score, e.keep) == RAD_OK) ++n;
     /* One session a group: the retention policy sees each conversation's ladder again. Ids
      * from 2^62 never meet a request id. */
     std::unordered_map<uint64_t, uint64_t> remap;
@@ -816,7 +838,7 @@ int64_t pc_import(PrefixCache& pc, PrefixStore& st, int64_t* snaps) {
         const uint64_t sid = it != remap.end() ? it->second
                                                : (remap[s.group] = (1ull << 62) + remap.size());
         if (pc.import_snapshot(s.key, s.pos, sid, unix_ms_to_mono(s.used_ms, mono, unix_ms),
-                               s.score) == RAD_OK)
+                               s.score, s.keep) == RAD_OK)
             ++k;
     }
     if (snaps) *snaps = k;
