@@ -2216,15 +2216,22 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
     }
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+    /* Only the quantising gather has the helper's `addend` operand; the plain gathers declare six,
+     * and a seventh (even RAD_NONE) is refused by the op schema -- a calibration run's bf16 trunk
+     * takes the plain form. */
+    if ((op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) && gather_q8)
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
-                    brows(gather_inv ? w.inv : w.sorted, rows * k),
-                    gather_q8 ? brow_slice(w.sum.q8, r0, rows, g.n_embd)
-                              : (gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE),
-                    gather_q8 ? brow_slice(w.sum.s8, r0, rows, g.n_embd / w.sum.g8)
-                              : (gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE),
+                    brows(w.inv, rows * k),
+                    brow_slice(w.sum.q8, r0, rows, g.n_embd),
+                    brow_slice(w.sum.s8, r0, rows, g.n_embd / w.sum.g8),
                     brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd),
                     hpart ? praw2(hpart, RAD_BF16, rows, g.n_embd) : RAD_NONE);
+    else if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+        RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
+                    brows(gather_inv ? w.inv : w.sorted, rows * k),
+                    gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                    gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);
