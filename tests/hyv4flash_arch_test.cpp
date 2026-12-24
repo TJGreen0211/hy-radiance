@@ -3785,6 +3785,21 @@ MetaKV dfly_meta(int layers = 1, bool wide = false, int64_t n_embd = 128) {
     k.set("dfly_target_index_topk", "16");
     return k;
 }
+/* dfly_meta's drafter as Hy4.1-flash's DFly2.1 (D-21): the logit correction (rank 16 over a 64-wide
+ * MLP, 7 slots) in place of the hidden one, fusion into rows 0..2, the chain sampled from the anchor,
+ * the trained block 8. */
+MetaKV dfly21_meta() {
+    MetaKV k = dfly_meta();
+    k.set("dfly_enable_logit_correction", "1");
+    k.set("dfly_enable_hidden_correction", "0");
+    k.set("dfly_use_mtp_fuse012", "1");
+    k.set("dfly_sample_from_anchor", "1");
+    k.set("dfly_logit_correction_rank", "16");
+    k.set("dfly_logit_correction_intermediate_size", "64");
+    k.set("dfly_logit_correction_num_slots", "7");
+    k.set("dfly_block_size", "8");
+    return k;
+}
 struct DeclDfly {
     MetaKV mk;
     RadBuilder b;
@@ -4370,7 +4385,11 @@ struct Replay {
                                     : mix(tag("raw"), (uint64_t)i));
         } else if (od.kind == RAD_OPK_WEIGHT) {
             v.rows = v.cols = 1;
-            v.own.push_back(tag("weight " + b.weights[od.handle - 1].name));
+            /* A slice of a weight (an element of DFly2.1's slot scales) is a value of its own; a
+             * whole weight keeps its name's tag. */
+            const uint64_t wt = tag("weight " + b.weights[od.handle - 1].name);
+            v.own.push_back(od.offset || od.rows > 0 ? mix(mix(wt, (uint64_t)od.offset), (uint64_t)od.rows)
+                                                     : wt);
         } else if (od.kind != RAD_OPK_NONE) {
             v.rows = v.cols = 1;
             v.own.push_back(mix(mix(tag("handle"), od.kind), mix((uint64_t)od.offset, (uint64_t)od.rows)));
@@ -4613,6 +4632,214 @@ TEST(dfly2_chain_rounds_compute_the_headers_chain_at_every_served_shape) {
         CHECK_EQ(wrong, (int64_t)0);
     }
     unsetenv("RADIANCE_HY4_DFLY_TEST_BREAK");
+}
+
+/* D-21: DFly2.1's pass, stated from the modelled ops at every depth it serves (1..7), full block
+ * and short, greedy and coupled:
+ *
+ *   fusion   x[j] += gate_j * f for j = 1, 2 from the fused row f before row 0's gate scales it;
+ *            rows 3.. stay the block's embeddings
+ *   round k  low = down(silu(gate(c)) * up(c)),  c = [hnorm(z[k]) | enorm(embed(prev))], z[k] the
+ *            block's row k (the anchor's for k = 0); low scaled by element k of the slot scales;
+ *            the head over z[k] itself; the shortlist over bf16(logits) + out(low)
+ *
+ * prev the anchor's token, then each proposal. */
+TEST(dfly21_chain_rounds_compute_the_logit_correction_at_every_served_shape) {
+    int64_t wrong = -1;
+    auto run = [&](int depth, int coupled, int64_t n, int64_t blk) {
+        wrong = -1;
+        DflyAt d(depth, 1, coupled, 16, bf16_encs, dfly21_meta());
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& df = d.df();
+        if (!df.served) fprintf(stderr, "    not served: %s\n", df.why.c_str());
+        REQUIRE(df.served);
+        REQUIRE(df.lc && df.fuse012 && df.aoff == 0);
+        Query* qp = nullptr;
+        auto c = d.query(n, blk, 1, &qp);
+        std::unique_ptr<Query> hold(qp);
+        if (!c->step_fail.empty()) fprintf(stderr, "%s\n", c->step_fail.c_str());
+        REQUIRE(c->step_fail.empty());
+        const int64_t rounds = depth - (df.block - blk), E = df.E, Vr = df.g.n_vocab;
+        const RadBuilder& b = d.b;
+        Replay rp(b);
+        std::vector<uint64_t> Z, F, prev, low;
+        for (int64_t s = 0; s < n; ++s) prev.push_back((uint64_t)qp->k->tok[(size_t)(s * blk)]);
+        const uint64_t wh = Replay::tag("weight dfly.lc_hidden_norm.weight"),
+                       we = Replay::tag("weight dfly.lc_embed_norm.weight"),
+                       wg = Replay::tag("weight dfly.lc_gate.weight"),
+                       wu = Replay::tag("weight dfly.lc_up.weight"),
+                       wd = Replay::tag("weight dfly.lc_down.weight"),
+                       wo = Replay::tag("weight dfly.lc_out.weight");
+        int64_t heads = 0, slots = 0, adds = 0, shares = 0;
+        bool gated = false, added = false;
+        wrong = 0;
+        for (const RecIssue& is : c->issues) {
+            int64_t k = -1;
+            for (int64_t i = 0; i < rounds; ++i) {
+                const auto& st = df.steps[(size_t)i];
+                if (is.op == st.op_head || is.op == st.op_slot || is.op == st.op_ladd ||
+                    is.op == st.op_topk)
+                    k = i;
+            }
+            const auto* st = k >= 0 ? &df.steps[(size_t)k] : nullptr;
+            /* fusion rows 1, 2: read the fused row as its GEMM left it */
+            for (int ji = 0; ji < 2; ++ji)
+                if (is.op == df.op_fj[ji]) {
+                    ++shares;
+                    if (gated) ++wrong;
+                    const Replay::View fu = rp.view(*b.op_of(is.op), is.opd[0]);
+                    wrong += fu.all() != std::vector<uint64_t>(F.begin(), F.begin() + (long)(n * E));
+                }
+            if (is.op == df.op_fgate) gated = true;
+            if (st && is.op == st->op_slot) {
+                ++slots;
+                /* the input: the correction's low-rank row, from the header's c */
+                const Replay::View lo = rp.view(*b.op_of(is.op), is.opd[0]);
+                REQUIRE_EQ(lo.cols, df.CR);
+                for (int64_t s = 0; s < n; ++s) {
+                    const size_t row = (size_t)((s * blk + k) * E);
+                    const std::vector<uint64_t> z(Z.begin() + (long)row, Z.begin() + (long)(row + E));
+                    std::vector<uint64_t> cc, pe, act;
+                    for (int64_t j = 0; j < E; ++j) pe.push_back(Replay::embed(prev[(size_t)s], j));
+                    for (int64_t j = 0; j < E; ++j) cc.push_back(Replay::linear("rmsnorm", wh, Replay::fold(z), j));
+                    for (int64_t j = 0; j < E; ++j) cc.push_back(Replay::linear("rmsnorm", we, Replay::fold(pe), j));
+                    for (int64_t j = 0; j < df.CIw; ++j)
+                        act.push_back(Replay::silu_mul(Replay::linear("gemm_nt", wg, Replay::fold(cc), j),
+                                                       Replay::linear("gemm_nt", wu, Replay::fold(cc), j)));
+                    for (int64_t j = 0; j < df.CR; ++j)
+                        wrong += lo.get(s, j) != Replay::linear("gemm_nt", wd, Replay::fold(act), j);
+                }
+                /* the scale: element k of the slot scales, alone */
+                const RadOperand& w = is.opd[1];
+                wrong += w.kind != RAD_OPK_WEIGHT || w.handle != df.c_slot || w.offset != k || w.rows != 1;
+            }
+            if (st && is.op == st->op_head) {
+                ++heads;
+                const Replay::View zr = rp.view(*b.op_of(is.op), is.opd[0]);
+                REQUIRE_EQ(zr.rows, n);
+                for (int64_t s = 0; s < n; ++s)
+                    for (int64_t j = 0; j < E; ++j)
+                        wrong += zr.get(s, j) != Z[(size_t)((s * blk + k) * E + j)];
+            }
+            if (st && is.op == st->op_ladd) {
+                ++adds;
+                added = true;
+                const Replay::View dl = rp.view(*b.op_of(is.op), is.opd[1]);
+                REQUIRE_EQ(dl.cols, Vr);
+                for (int64_t s = 0; s < n; ++s) {
+                    const std::vector<uint64_t> l(low.begin() + (long)(s * df.CR),
+                                                  low.begin() + (long)((s + 1) * df.CR));
+                    for (int64_t j = 0; j < Vr; ++j)
+                        wrong += dl.get(s, j) != Replay::linear("gemm_nt", wo, Replay::fold(l), j);
+                }
+            }
+            if (st && is.op == st->op_topk) {   /* the shortlist reads the corrected bf16 logits */
+                wrong += !added || is.opd[0].handle != df.lbf;
+                added = false;
+            }
+            rp.issue(is);
+            if (is.op == df.p_fuse.op) F = rp.rows_of(df.fu, n);
+            if (is.op == df.op_scatter) {   /* the block after the fusion */
+                const std::vector<uint64_t> X = rp.rows_of(df.x, n * blk);
+                for (int64_t s = 0; s < n; ++s)
+                    for (int64_t j = 1; j < blk; ++j) {
+                        const uint64_t tk = (uint64_t)qp->k->tok[(size_t)(s * blk + j)];
+                        bool same = true;
+                        for (int64_t cI = 0; cI < E; ++cI)
+                            same = same && X[(size_t)((s * blk + j) * E + cI)] == Replay::embed(tk, cI);
+                        wrong += j <= 2 ? same : !same;
+                    }
+            }
+            if (is.op == (df.op_final_add ? df.op_final_add : df.op_final)) Z = rp.rows_of(df.z, n * blk);
+            if (st && is.op == st->op_slot) low = rp.rows_of(df.cd, n);
+            for (int64_t i = 0; i < rounds; ++i) {
+                const auto& sti = df.steps[(size_t)i];
+                if (is.op == sti.op_tok) {
+                    const Replay::View t = rp.view(*b.op_of(is.op), is.opd[0]);
+                    for (int64_t s = 0; s < n; ++s) prev[(size_t)s] = t.get(s, 0);
+                }
+            }
+        }
+        for (size_t i = 0; i < rp.bad.size() && i < 4; ++i) fprintf(stderr, "    replay: %s\n", rp.bad[i].c_str());
+        CHECK_EQ(rp.bad.size(), (size_t)0);
+        CHECK_EQ(heads, rounds);
+        CHECK_EQ(slots, rounds);
+        CHECK_EQ(adds, rounds);
+        CHECK_EQ(shares, std::min<int64_t>(2, blk - 1));
+    };
+    for (int depth = 1; depth <= 7; ++depth)
+        for (int coupled : { 0, 1 })
+            for (int64_t n : { (int64_t)1, (int64_t)2, (int64_t)8 }) {
+                run(depth, coupled, n, depth + 1);
+                CHECK_EQ(wrong, (int64_t)0);
+                if (depth >= 4) {
+                    run(depth, coupled, n, 4);
+                    CHECK_EQ(wrong, (int64_t)0);
+                }
+            }
+}
+
+/* D-21: DFly2.1 serves 1..min(slots, block - 1) proposals and DFly2 still 1..5; at two ranks the
+ * correction splits (its MLP by rows and columns, its out by the head's vocabulary) and the pass
+ * runs. */
+TEST(dfly21_serves_up_to_its_slots_and_splits_over_two_ranks) {
+    {
+        DeclDfly d(8, dfly21_meta());
+        CHECK(!d.df().served);
+        CHECK(d.df().why.find("DFly2.1 has 7 correction slots") != std::string::npos);
+    }
+    {
+        DeclDfly d(6);
+        CHECK(!d.df().served);
+        CHECK(d.df().why.find("DFly2 was trained at 5 proposals") != std::string::npos);
+    }
+    for (int coupled : { 0, 1 }) {
+        DflyAt d(7, 2, coupled, 16, bf16_encs, dfly21_meta());
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& df = d.df();
+        REQUIRE(df.served);
+        CHECK_EQ(df.CIw, (int64_t)32);
+        CHECK(df.op_ar_c != 0);
+        for (int64_t n : { (int64_t)1, (int64_t)8 }) {
+            Query* qp = nullptr;
+            auto c = d.query(n, 8, 2, &qp);
+            std::unique_ptr<Query> hold(qp);
+            if (!c->step_fail.empty()) fprintf(stderr, "%s\n", c->step_fail.c_str());
+            CHECK(c->step_fail.empty());
+            int64_t merges = 0;
+            for (const RecIssue& is : c->issues)
+                for (const auto& st : df.steps) merges += is.op == st.op_merge;
+            CHECK_EQ(merges, (int64_t)7);
+        }
+    }
+}
+
+/* D-21: DFly2.1's correction MLP read quantised, as the trunk's Lin reads it (gate and up int8 at
+ * mini's K = 256; down's K is the 64-wide MLP, too narrow for a 128 group, so it stays bf16 here):
+ * still served, and the pass runs at one and two ranks. */
+void dfly21_i8_encs(RadBuilder* b) {
+    bf16_encs(b);
+    b->encs.insert(b->encs.begin(), { "dfly.lc_gate.weight", enc_i8(true) });
+    b->encs.insert(b->encs.begin(), { "dfly.lc_up.weight", enc_i8(true) });
+}
+TEST(dfly21_reads_its_correction_quantised) {
+    for (const int world : { 1, 2 }) {
+        DflyAt d(7, world, 0, 16, dfly21_i8_encs, dfly21_meta());
+        REQUIRE_EQ(d.rc, RAD_OK);
+        const auto& df = d.df();
+        if (!df.served) fprintf(stderr, "    not served: %s\n", df.why.c_str());
+        REQUIRE(df.served);
+        CHECK(df.c_g.q && df.c_u.q);
+        CHECK(!df.c_d.q && !df.c_o.q);
+        for (int64_t n : { (int64_t)1, (int64_t)8 })
+            for (int64_t blk : { (int64_t)8, (int64_t)4 }) {
+                Query* qp = nullptr;
+                auto c = d.query(n, blk, world, &qp);
+                std::unique_ptr<Query> hold(qp);
+                if (!c->step_fail.empty()) fprintf(stderr, "%s\n", c->step_fail.c_str());
+                CHECK(c->step_fail.empty());
+            }
+    }
 }
 
 /* D-02: what a query pass no longer launches. One gather and one norm for all the rounds' rows of

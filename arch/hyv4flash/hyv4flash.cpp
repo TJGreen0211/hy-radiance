@@ -393,6 +393,26 @@ static int read_shape(Shape& s, const RadModelMeta* m) {
     }
 
     s.dfly_layers = top(m, "dfly_num_hidden_layers", 0);
+    /* DFly2.1's keys, with vLLM's defaults (models/hy_v4/dfly_config.py): the hidden correction
+     * unless the logit one is on, slot0 fusion unless fuse012 is asked for, the confidence head's
+     * low-rank input only with the logit correction. */
+    s.dfly_logit_corr = top(m, "dfly_enable_logit_correction", 0) == 1;
+    s.dfly_hidden_corr = top(m, "dfly_enable_hidden_correction", s.dfly_logit_corr ? 0 : 1) == 1;
+    s.dfly_fuse012 = top(m, "dfly_use_mtp_fuse012", 0) == 1 ||
+                     !std::strcmp(rad_meta_gets(m, "dfly_mtp_fusion", "slot0"), "fuse012");
+    s.dfly_anchor = top(m, "dfly_sample_from_anchor", 0) == 1;
+    s.dfly_conf_lc = s.dfly_logit_corr && top(m, "dfly_confidence_head_with_lc", 0) == 1;
+    s.dfly_lc_rank = top(m, "dfly_logit_correction_rank", 0);
+    s.dfly_lc_ff = top(m, "dfly_logit_correction_intermediate_size", 0);
+    if (s.dfly_lc_ff <= 0) s.dfly_lc_ff = s.n_embd;
+    s.dfly_lc_slots = top(m, "dfly_logit_correction_num_slots", 0);
+    s.dfly_block_size = top(m, "dfly_block_size", 0);
+    if (s.dfly_layers > 0 && s.dfly_logit_corr && s.dfly_hidden_corr)
+        return refuse("the config enables both DFly corrections (dfly_enable_logit_correction and "
+                      "dfly_enable_hidden_correction); vLLM refuses that too");
+    if (s.dfly_layers > 0 && s.dfly_logit_corr && (s.dfly_lc_rank <= 0 || s.dfly_lc_slots <= 0))
+        return refuse("the config enables DFly's logit correction without a positive "
+                      "dfly_logit_correction_rank and dfly_logit_correction_num_slots");
     s.v_layers = top(m, "vision_config.num_hidden_layers", 0);
     s.v_embd = top(m, "vision_config.hidden_size", 0);
     s.v_ff = top(m, "vision_config.intermediate_size", 0);
@@ -675,20 +695,44 @@ static int drafter(RadBuilder* b, Model& m) {
     const bool chain_split = s.world > 1 && E % s.world == 0;
     const int chain_row = chain_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
     const int chain_col = chain_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    struct { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; } one[] = {
+    /* DFly2.1's logit correction (D-21): gate and up [I, 2E] by rows and down [rank, I] by columns
+     * as the hidden correction's, and out_proj [vocab, rank] by rows, the trunk head's vocabulary
+     * shard, so a rank adds its delta to the logits it already holds. */
+    const int64_t I = s.dfly_lc_ff, R = s.dfly_lc_rank, V = s.n_vocab;
+    const bool lc_split = s.world > 1 && I % s.world == 0 && V % s.world == 0;
+    const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+    const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
+    struct One { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; };
+    std::vector<One> one = {
         { "dfly.fusion.weight", "mtp_fusion.eh_proj.weight", false, E, 2 * E, true, RAD_SHARD_NONE },
         { "dfly.fusion_embed_norm.weight", "mtp_fusion.enorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_gate", "mtp_fusion.gate", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col },
         { "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, E, false, RAD_SHARD_NONE },
+        { "dfly.confidence.weight", "confidence_head.proj.weight", false, 1,
+          E + (s.dfly_conf_lc ? R : 0), false, RAD_SHARD_NONE },
         { "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE },
     };
+    if (s.dfly_fuse012) {
+        one.push_back({ "dfly.fusion_gate1", "mtp_fusion.gate1", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false, RAD_SHARD_NONE });
+    }
+    if (s.dfly_hidden_corr) {
+        one.push_back({ "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row });
+        one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col });
+    }
+    if (s.dfly_logit_corr) {
+        one.push_back({ "dfly.lc_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.lc_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.lc_gate.weight", "logit_correction.gate_proj.weight", false, I, 2 * E, true, lc_row });
+        one.push_back({ "dfly.lc_up.weight", "logit_correction.up_proj.weight", false, I, 2 * E, true, lc_row });
+        one.push_back({ "dfly.lc_down.weight", "logit_correction.down_proj.weight", false, R, I, true, lc_col });
+        one.push_back({ "dfly.lc_out.weight", "logit_correction.out_proj.weight", false, V, R, true, lc_row });
+        one.push_back({ "dfly.lc_slot_scale", "logit_correction.slot_scale", true, s.dfly_lc_slots, 0, false, RAD_SHARD_NONE });
+    }
     for (const auto& w : one) {
         const char* name = nm.f("%s", w.name);
         RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));

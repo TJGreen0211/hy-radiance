@@ -23,6 +23,7 @@ constexpr int HEADS = 2, SWA_HEADS = 4, FF = 256, NE = 4, FE = 128, LAT = 128;
 constexpr int IXH = 2, IXD = 16, POOL = 4, MAP = 300;
 constexpr int EHEADS = 10, EHD = 8, EROWS = 264; /* 11+13+17+19+23 + 29+31+37+41+43 */
 constexpr int DFF = 192, VE = 32, VF = 64, VP = 4, VM = 2, VPOS = 17;
+constexpr int LC_RANK = 16, LC_FF = 128, LC_SLOTS = 7;   /* DFly2.1's logit correction (D-21) */
 
 struct Fixture {
     tiny::TempDir dir;
@@ -33,8 +34,11 @@ struct Fixture {
     /* `dfly_cfg`: the drafter's full config (its target layers, mask id and selection width), so
      * that declare serves it (hyv4flash_dfly.h); without, the drafter is declared only. The
      * tensors are the same either way. */
-    explicit Fixture(bool dfly_cfg = false)
-        : dir(dfly_cfg ? "hyv4flash_convert_dfly" : "hyv4flash_convert") {
+    /* `dfly21`: Hy4.1-flash's DFly2.1 instead (D-21): a logit correction in place of the hidden one,
+     * the fusion's gate1 and gate2, a confidence head over [hidden | low rank], with its config keys. */
+    explicit Fixture(bool dfly_cfg = false, bool dfly21 = false)
+        : dir(dfly21 ? "hyv4flash_convert_dfly21"
+                     : dfly_cfg ? "hyv4flash_convert_dfly" : "hyv4flash_convert") {
         if (!dir.ok()) return;
         ckpt = dir / "model";
         if (!std::filesystem::create_directory(ckpt)) return;
@@ -177,13 +181,25 @@ struct Fixture {
             gain(p + "mtp_fusion.enorm.weight", H);
             gain(p + "mtp_fusion.hnorm.weight", H);
             mat(p + "mtp_fusion.gate", { H });
-            gain(p + "hidden_correction.embed_norm.weight", H);
-            gain(p + "hidden_correction.hidden_norm.weight", H);
-            mat(p + "hidden_correction.gate_proj.weight", { H, 2 * H });
-            mat(p + "hidden_correction.up_proj.weight", { H, 2 * H });
-            mat(p + "hidden_correction.down_proj.weight", { H, H });
+            if (dfly21) {
+                mat(p + "mtp_fusion.gate1", { H });
+                mat(p + "mtp_fusion.gate2", { H });
+                gain(p + "logit_correction.embed_norm.weight", H);
+                gain(p + "logit_correction.hidden_norm.weight", H);
+                mat(p + "logit_correction.gate_proj.weight", { LC_FF, 2 * H });
+                mat(p + "logit_correction.up_proj.weight", { LC_FF, 2 * H });
+                mat(p + "logit_correction.down_proj.weight", { LC_RANK, LC_FF });
+                mat(p + "logit_correction.out_proj.weight", { V, LC_RANK });
+                mat(p + "logit_correction.slot_scale", { LC_SLOTS });
+            } else {
+                gain(p + "hidden_correction.embed_norm.weight", H);
+                gain(p + "hidden_correction.hidden_norm.weight", H);
+                mat(p + "hidden_correction.gate_proj.weight", { H, 2 * H });
+                mat(p + "hidden_correction.up_proj.weight", { H, 2 * H });
+                mat(p + "hidden_correction.down_proj.weight", { H, H });
+            }
             gain(p + "final_norm.weight", H);
-            mat(p + "confidence_head.proj.weight", { 1, H });
+            mat(p + "confidence_head.proj.weight", { 1, dfly21 ? H + LC_RANK : H });
             mat(p + "confidence_head.proj.bias", { 1 });
         }
         {
@@ -210,13 +226,26 @@ struct Fixture {
             mat("vit.perceive.proj.2.bias", { H });
             mat("vit.perceive.image_newline", { H });
         }
+        if (dfly21) {   /* Hy4.1-flash's keys (its config.json), at the fixture's sizes */
+            config["dfly_enable_logit_correction"] = true;
+            config["dfly_enable_hidden_correction"] = false;
+            config["dfly_use_mtp_fuse012"] = true;
+            config["dfly_mtp_fusion"] = "fuse012";
+            config["dfly_sample_from_anchor"] = true;
+            config["dfly_logit_correction_rank"] = LC_RANK;
+            config["dfly_logit_correction_intermediate_size"] = LC_FF;
+            config["dfly_logit_correction_num_slots"] = LC_SLOTS;
+            config["dfly_confidence_head_with_lc"] = true;
+            config["dfly_enable_confidence_head"] = true;
+            config["dfly_block_size"] = 8;
+        }
         if (dfly_cfg) {
             config["dfly_target_kv_layers"] = { 2 };
             config["dfly_target_index_layer"] = { 2 };
             config["dfly_mask_token_id"] = V - 1;
             config["dfly_target_index_topk"] = 16;
             config["dfly_context_local_window"] = nullptr;
-            config["dfly_mtp_fusion"] = "slot0";
+            if (!dfly21) config["dfly_mtp_fusion"] = "slot0";
         }
         if (!tiny::write_checkpoint(ckpt, config, ts)) return;
         for (const auto& t : ts) src[t.name] = std::string(t.bytes.begin(), t.bytes.end());
@@ -241,6 +270,10 @@ const Fixture& fixture() {
 }
 const Fixture& fixture_dfly() {
     static const Fixture f(true);
+    return f;
+}
+const Fixture& fixture_dfly21() {
+    static const Fixture f(true, true);
     return f;
 }
 
@@ -424,6 +457,49 @@ TEST(serving_the_drafter_leaves_its_stored_tensors_as_the_manifest_declared_them
     CHECK(plain(fd, "dfly.correct_up.weight") == at(p + "hidden_correction.up_proj.weight"));
     CHECK(plain(fd, "dfly.confidence.weight") == at(p + "confidence_head.proj.weight"));
     CHECK(fd.find("dfly.token_embd.weight") == nullptr);   /* the release shares the trunk's */
+}
+
+/* D-21: Hy4.1-flash's DFly2.1 converts. Its logit correction, the fusion's gate1 / gate2 and the
+ * wider confidence head are stored as the checkpoint holds them, nothing of the checkpoint is left
+ * unread, there is no hidden correction, and the drafter is declined by name (its query pass is
+ * DFly2's), so speculation falls back to prompt lookup rather than drafting from the wrong graph. */
+TEST(dfly21_is_stored_whole_and_served) {
+    const Fixture& d = fixture_dfly21();
+    REQUIRE(d.ok);
+    std::string log;
+    const std::string out = d.dir / "dfly21.rad";
+    REQUIRE_EQ(d.convert(out, {}, &log), 0);
+    CHECK(log.find("are read by no declared weight") == std::string::npos);
+    CHECK(log.find("declared and not served") == std::string::npos);
+    RadFile f;
+    REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
+    auto at = [&](const std::string& n) { return d.src.at(n); };
+    const std::string p = "model.dfly_layers.";
+    const struct { const char* name; const char* src; } kept[] = {
+        { "dfly.fusion_gate1", "mtp_fusion.gate1" },
+        { "dfly.fusion_gate2", "mtp_fusion.gate2" },
+        { "dfly.lc_gate.weight", "logit_correction.gate_proj.weight" },
+        { "dfly.lc_up.weight", "logit_correction.up_proj.weight" },
+        { "dfly.lc_down.weight", "logit_correction.down_proj.weight" },
+        { "dfly.lc_out.weight", "logit_correction.out_proj.weight" },
+        { "dfly.confidence.weight", "confidence_head.proj.weight" },
+    };
+    for (const auto& k : kept) {
+        const RadFileEntry* e = f.find(k.name);
+        if (!e) { fprintf(stderr, "'%s' not stored\n", k.name); CHECK(false); continue; }
+        CHECK(plain(f, k.name) == at(p + k.src));
+    }
+    const RadFileEntry* out_w = f.find("dfly.lc_out.weight");
+    REQUIRE(out_w != nullptr);
+    CHECK_EQ(out_w->shape[0], (int64_t)V);
+    CHECK_EQ(out_w->shape[1], (int64_t)LC_RANK);
+    const RadFileEntry* conf = f.find("dfly.confidence.weight");
+    REQUIRE(conf != nullptr);
+    CHECK_EQ(conf->shape[1], (int64_t)(H + LC_RANK));
+    for (const char* n : { "dfly.lc_embed_norm.weight", "dfly.lc_hidden_norm.weight", "dfly.lc_slot_scale" })
+        CHECK(f.find(n) != nullptr);
+    CHECK(f.find("dfly.correct_gate.weight") == nullptr);
+    CHECK(f.find("dfly.correct_down.weight") == nullptr);
 }
 
 /* WP13.9: a recipe over the drafter's linears (rotated int8, at the fixture's 128-wide hidden size the

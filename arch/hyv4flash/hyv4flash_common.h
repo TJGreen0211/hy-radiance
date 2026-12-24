@@ -60,6 +60,12 @@ struct Shape {
     int64_t window = 0;   /* keys a sliding row sees, its own token included */
     /* DFly2 and the tower */
     int64_t dfly_layers = 0;
+    /* DFly2.1 (Hy4.1-flash; vLLM a8a0566cc6, notes/backlog/design/D-21.md): a logit correction in
+     * place of the hidden one, the fusion added into rows 0..2 (`fuse012`), proposals sampled from
+     * the anchor's row on. Off for DFly2 (Hy4-flash), whose config has none of these keys. */
+    bool dfly_hidden_corr = true, dfly_logit_corr = false, dfly_fuse012 = false, dfly_anchor = false;
+    bool dfly_conf_lc = false;   /* the confidence head reads [hidden | the correction's low rank] */
+    int64_t dfly_lc_rank = 0, dfly_lc_ff = 0, dfly_lc_slots = 0, dfly_block_size = 0;
     int64_t v_layers = 0, v_embd = 0, v_ff = 0, v_patch = 0, v_chan = 0, v_merge = 0, v_pos = 0;
     int64_t v_heads = 0, v_side = 0;   /* v_side: the position grid's side, max_image_size / patch */
     double v_eps = 1e-5;

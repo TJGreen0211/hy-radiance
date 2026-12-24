@@ -20,3 +20,8 @@ dfly.fusion.weight                     rtn        codes=i8 group=256 scale=u8 sc
 dfly.correct_gate.weight               rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 dfly.correct_up.weight                 rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 dfly.correct_down.weight               rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+# DFly2.1 (Hy4.1-flash, D-21): the logit correction's MLP. Its out_proj (K = 128, the rank) stays
+# as shipped: 31 MB at bf16 (int8 g128 would fit K = 128; IQ8R's 256-wide group would not).
+dfly.lc_gate.weight                    rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.lc_up.weight                      rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.lc_down.weight                    rtn        codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
