@@ -195,6 +195,11 @@ struct ModuleImage {
 
 struct Module {
     const void* bundle = nullptr;
+    /* The library whose image holds `bundle`, as dladdr named it at registration: a record outlives
+     * its plugin (__hipUnregisterFatBinary keeps it), and the address can later fall inside a
+     * library loaded after the plugin closed, so liveness is "the same file at the same base". */
+    std::string lib;
+    const void* lib_base = nullptr;
     std::mutex  mu;
     std::unordered_map<std::string, ModuleImage> image;   /* by isa */
     hsa_executable_t exec[kMaxDevices] = {};
@@ -485,6 +490,13 @@ bool init_devices() {
 
 /* The code object this module holds for the card's preferred target, parsed once: metadata for
  * every kernel it describes, whether or not any of them has been launched. */
+/* Whether the library that registered `m` is still mapped where it was: same file, same base. */
+bool module_live(const Module* m) {
+    Dl_info di;
+    return m->bundle && dladdr(m->bundle, &di) && di.dli_fbase == m->lib_base &&
+           m->lib == (di.dli_fname ? di.dli_fname : "");
+}
+
 ModuleImage* module_image(Module* m, const std::vector<std::string>& isas) {
     ModuleImage& im = m->image[isas.front()];
     if (!im.parsed) {
@@ -5193,6 +5205,14 @@ int a_kernel_scratch_max(int device, uint32_t* largest, int* declared, int* tota
     ScratchScan scan;
     for (Module* m : ms) {
         std::lock_guard<std::mutex> lk(m->mu);
+        /* Records outlive their plugin (__hipUnregisterFatBinary keeps them): a library the loader
+         * refused and closed leaves a bundle pointer into its unmapped image, and parsing it here
+         * faulted at the plan whenever the startup closed one (a calibration run's --kernels list).
+         * The address can even fall inside a library loaded later (libopenblas took one's range),
+         * so a record is live only while dladdr -- which reads the loader's map, not the address
+         * -- names the library that registered it at the same base (Module::lib). A module never
+         * parsed whose library is gone is skipped. */
+        if (!m->image.count(isas.front()) && !module_live(m)) continue;
         const ModuleImage* im = module_image(m, isas);
         if (!im->co) continue;
         for (const auto& kv : im->meta)
@@ -5402,6 +5422,14 @@ using namespace rad::aql;
 
 extern "C" {
 
+static void note_owner(Module* m) {
+    Dl_info di;
+    if (m->bundle && dladdr(m->bundle, &di)) {
+        m->lib = di.dli_fname ? di.dli_fname : "";
+        m->lib_base = di.dli_fbase;
+    }
+}
+
 void** __hipRegisterFatBinary(const void* data) {
     void** h = real().reg_fat ? real().reg_fat(data) : nullptr;
     /* The wrapper is { magic, version, binary, reserved }; `binary` is the offload bundle. */
@@ -5415,6 +5443,7 @@ void** __hipRegisterFatBinary(const void* data) {
         if (!h) {
             Module* m = new Module();
             m->bundle = w->binary;
+            note_owner(m);
             r.order.push_back(m);
             return h;
         }
@@ -5425,6 +5454,7 @@ void** __hipRegisterFatBinary(const void* data) {
          * abandoned. */
         if (!m || m->bundle != w->binary) m = new Module();
         m->bundle = w->binary;
+        note_owner(m);
         r.order.push_back(m);
     }
     return h;
