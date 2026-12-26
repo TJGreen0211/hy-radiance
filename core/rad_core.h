@@ -1400,6 +1400,11 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
+    /* --expert-helpers: cards that are not ranks and serve routed experts beside them
+     * (notes/backlog/design/E-01.md), as PCI addresses ("0000:13:00.0") or device ordinals,
+     * comma-separated; empty for none. Helper h pairs with rank h mod tp; the band's experts are
+     * computed on the helper with libhalo's rows. */
+    std::string expert_helpers;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per

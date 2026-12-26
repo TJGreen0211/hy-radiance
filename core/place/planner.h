@@ -117,6 +117,18 @@ struct MoveUnit {
      * if they land in the file tier -- so the expert fill pins them in the host pool ahead of
      * everything ranked. One layer's experts, a fraction of the pool. */
     bool    draft_head = false;
+    /* An expert helper card holds this unit's whole expert (notes/backlog/design/E-01.md D7): the
+     * band, ranked right after the static residents. The rank keeps its pooled copy (D12) and the
+     * unit stays movable: where the lent slots have room the mover promotes it like any pooled
+     * unit, and while it is resident on every rank the ranks compute it themselves (the engine's
+     * mask follows residency, Engine::helper_mask_refresh). */
+    bool    helper = false;
+    /* A band unit the rank keeps no copy of (E-01h): the helper alone computes it. It has no pool
+     * slot and is never loaded, staged or promoted (not movable); its weights point at a zeroed
+     * region, which no kernel reads, since every pass that routes to it drops it for the helper
+     * (Ctx::helper_mask refuses a pass that would not). The band's first PlannerInput::helper_keep
+     * units in rank order keep their copies and stay as `helper` alone describes. */
+    bool    helper_only = false;
 };
 
 /* The strongest access class in a group, "read most surely", decides the group's: a group with
@@ -247,6 +259,10 @@ public:
     int64_t tower_disk_bytes = 0;   /* --vision-tower-placement disk: held nowhere until an encode */
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
+    /* E-01h: the helper_only units, which the tier totals leave out (they have no bytes anywhere
+     * on this rank), and the pooled bytes they would have taken. */
+    int64_t helper_only_units = 0;
+    int64_t helper_only_bytes = 0;
     /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled
      * units, and the share threshold it derived from the fraction (Plan::report). */
     int64_t pinned_units = 0;
@@ -305,6 +321,18 @@ struct PlannerInput {
     /* No card is visible and the device backend is host memory (device_is_host()), so a host
      * kernel can read the weights pool as well as the mapping. See mapped_unit(). */
     bool                  host_backend = false;
+    /* The expert helpers' room for whole experts, and at most how many (-1: no cap). The band is
+     * the first pooled trunk experts in rank order, each charged world_size x its shard's bytes
+     * (a helper holds both ranks' shards, D2). 0 is no helper. */
+    int64_t               helper_bytes = 0;
+    int64_t               helper_max = -1;
+    /* E-01h: how many of the band's units, first in rank order, keep their pooled copies; the rest
+     * are MoveUnit::helper_only and cost the host pool nothing. -1 (the default): all keep them. */
+    int64_t               helper_keep = -1;
+    int32_t               n_trunk_layers = 0;
+    /* A whole expert's bytes on a helper by layer, as the container stores it (the band's charge);
+     * a layer missing here is charged world_size x its shard. */
+    std::vector<int64_t>  helper_expert_bytes;
     /* The file tier relayouts a weight on every read when its kernel has a relayout
      * (weight_file_relaid), so such a unit may go there too, not only one stored as it is read.
      * The engine's mover does; a caller whose mover has no relayout leaves it false. */

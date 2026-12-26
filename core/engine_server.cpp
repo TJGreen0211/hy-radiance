@@ -214,6 +214,8 @@ int Engine::run_server() {
                 s.experts.heat_enabled = live_tier;
                 s.experts.layer_units.assign((size_t)n_layer, 0);
                 s.experts.layer_resident.assign((size_t)n_layer, 0);
+                s.experts.layer_helper.assign((size_t)n_layer, 0);
+                s.experts.helper_dropped = hmask_dropped_;
                 for (size_t u = 0; u < p.units.size(); ++u) {
                     const MoveUnit& mu = p.units[u];
                     if (mu.expert < 0 || mu.layer < 0) continue;
@@ -231,6 +233,10 @@ int Engine::run_server() {
                     if (mu.movable) s.experts.movable++;
                     s.experts.layer_units[(size_t)mu.layer]++;
                     if (t == Tier::VRAM) s.experts.layer_resident[(size_t)mu.layer]++;
+                    if (mu.helper) {
+                        s.experts.helper_units++;
+                        s.experts.layer_helper[(size_t)mu.layer]++;
+                    }
                 }
                 s.experts.promotions   = (int64_t)ms.promotions;
                 s.experts.demotions    = (int64_t)ms.demotions;

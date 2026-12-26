@@ -127,6 +127,14 @@ public:
      * their way. */
     void forget_ring();
 
+    /* E-01f: units the ranks drop on the passes this stager arms for, which an expert helper
+     * computes: unit u is skipped while bit `bit[u]` (-1: never) of `*mask` is set. The engine owns
+     * the mask and changes it only between steps; null stages every pooled unit. */
+    void set_skip(const std::vector<uint32_t>* mask, std::vector<int32_t> bit) {
+        skip_mask_ = mask;
+        skip_bit_ = std::move(bit);
+    }
+
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
@@ -173,6 +181,9 @@ private:
     std::vector<RadEvent> after_;      /* what the next copy goes behind */
 
     Mover*   mover_ = nullptr;
+    const std::vector<uint32_t>* skip_mask_ = nullptr;
+    std::vector<int32_t>         skip_bit_;
+    std::vector<int32_t>         keep_;        /* stage_layer's units after the skip */
     char*    region_ = nullptr;
     char*    low_ = nullptr;           /* the ring's place at the span's shared level, or null */
     char*    base_ = nullptr;          /* where the places in the ring are */

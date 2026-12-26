@@ -182,6 +182,7 @@ Mover::~Mover() {
         if (file_vram_) rad_dev_free(file_vram_, RAD_MEM_DEVICE);
         if (windows_) rad_dev_free(windows_, RAD_MEM_HOST_PINNED);
         if (zero_region_) rad_dev_free(zero_region_, RAD_MEM_HOST_PINNED);
+        if (alone_) rad_dev_free(alone_, RAD_MEM_HOST_PINNED);
     }
     /* The pageable region is always ours: Pools has no pageable pool, since pageable memory is
      * not a device-visible budget and nothing else contends for it. */
@@ -228,7 +229,8 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
 
     /* ---- how many slots each class needs, counted before anything is allocated ------------- */
     std::vector<int64_t> n_slab(plan.classes.size(), 0), n_pool(plan.classes.size(), 0);
-    int64_t static_need = 0, pageable_need = 0;
+    int64_t static_need = 0, pageable_need = 0, alone_need = 0;
+    alone_units_ = 0;
     for (size_t u = 0; u < plan.units.size(); ++u) {
         const MoveUnit& mu = plan.units[u];
         UnitState& us = unit_[u];
@@ -253,6 +255,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         } else if (mu.tier == Tier::VRAM) {
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
+        } else if (mu.tier == Tier::HostPinned && mu.helper_only) {
+            us.helper_only = true;
+            ++alone_units_;
+            alone_need = std::max(alone_need, plan.classes[(size_t)mu.slab_class].stride);
         } else if (mu.tier == Tier::HostPinned) {
             /* --vision-tower-placement disk: no slot on any rank. Engine::load_towers reads the
              * unit into a pinned buffer when an encode needs it and hands every rank its address
@@ -631,6 +637,19 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         pageable_bytes_ = pageable_need;
     }
 
+    if (alone_need > 0) {
+        alone_ = (char*)reserve("expert helper's band (no copy here)", alone_need + RAD_ALIGN_UNIT,
+                                RAD_MEM_HOST_PINNED);
+        if (!alone_) {
+            RAD_ERR("mover: no pinned memory for the %s region the helper's own units point at",
+                    humanb(alone_need).c_str());
+            return RAD_E_NOMEM;
+        }
+        std::memset(alone_, 0, (size_t)(alone_need + RAD_ALIGN_UNIT));
+        alone_dev_ = (char*)rad_dev_device_ptr(alone_);
+        if (!alone_dev_) alone_dev_ = alone_;
+    }
+
     /* ---- the file tier -------------------------------------------------------------------- */
     bool want_file = false;
     for (const MoveUnit& mu : plan.units) if (mu.tier == Tier::SSD) want_file = true;
@@ -809,6 +828,9 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
     if (pageable_bytes_ > 0)
         RAD_INFO("mover: %s of pageable host memory for the units no tier could hold",
                  humanb(pageable_bytes_).c_str());
+    if (alone_units_ > 0)
+        RAD_INFO("mover: %lld band units are the expert helper's alone: no pool slot, never loaded "
+                 "or promoted here", (long long)alone_units_);
     return RAD_OK;
 }
 
@@ -859,6 +881,7 @@ void* Mover::unit_base(int32_t unit) const {
         return cp.slot_ptr(us.slab_slot);
     if (us.tier == Tier::VRAM && us.static_off >= 0 && static_vram_)
         return (char*)static_vram_ + us.static_off;
+    if (us.helper_only) return alone_dev_;
     if (us.tier == Tier::HostPinned && us.pool_slot >= 0 && cp.has_pool_dev())
         return cp.pool_dev_ptr(us.pool_slot);
     if (us.tier == Tier::HostPageable && us.static_off >= 0 && pageable_)

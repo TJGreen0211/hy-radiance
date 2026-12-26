@@ -67,6 +67,11 @@ struct ExpertPlane {
     /* Per layer, so a starved layer shows as a number, not only as a dark band. */
     std::vector<int32_t> layer_units;
     std::vector<int32_t> layer_resident;
+    /* The expert helpers' band (E-01 D7): units whose whole expert a helper card holds. They are
+     * also counted under their plan tier (pinned: the rank keeps its copy, D12). */
+    int64_t              helper_units = 0;
+    int64_t              helper_dropped = 0;   /* of them, the ones the helper computes now (not resident on every rank) */
+    std::vector<int32_t> layer_helper;
 
     /* Mover activity, cumulative since start; readers take rates by subtracting two polls. */
     int64_t promotions = 0, demotions = 0;
