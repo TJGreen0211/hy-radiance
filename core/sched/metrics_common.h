@@ -93,6 +93,20 @@ struct SchedMetricsCommon {
     int64_t attn_cached_tokens = 0;
     int64_t linear_cached_tokens = 0;
     int64_t prefix_evictions = 0;
+
+    /* --prefix-cache-dir, set by the engine after each flush and page-in. */
+    struct Disk {
+        int64_t written_bytes = 0;      /* payload bytes written, all flushes */
+        int64_t written_hour = 0;       /* of those, in the last hour */
+        int64_t admitted = 0;           /* items written */
+        int64_t rejected = 0;           /* new items not admitted (never reused, short, idle) */
+        int64_t deferred = 0;           /* admitted, over the write budget for now */
+        int64_t entries = 0, snaps = 0; /* what the store holds */
+        int64_t bytes = 0;              /* on disk, every segment */
+        int64_t loaded = 0;             /* entries indexed at startup */
+        int64_t paged_in = 0;           /* entries read back on a hit */
+        int64_t compactions = 0;
+    } disk;
     int64_t prefix_ckpt_evictions = 0;
     int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;
     int64_t prefix_expired = 0, prefix_ckpt_expired = 0;   /* --prefix-cache-ttl */
