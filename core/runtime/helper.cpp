@@ -124,7 +124,9 @@ int HelperLink::open(const Opts& o) {
         rad_stream_destroy(t);
         if (rc < 0) return fail("the rank card's boxes could not be cleared");
     }
-    if (rad_stream_create(&side_, 0) < 0 || rad_event_create_local(&side_ev_) < 0)
+    /* Only when the copy-out runs beside the rank's queue: each stream is a hardware queue, and an
+     * R9700 has four slots for them, so an unused one still costs the rank card a slot. */
+    if (o.side && (rad_stream_create(&side_, 0) < 0 || rad_event_create_local(&side_ev_) < 0))
         return fail("no copy-out stream on the rank card");
     if (o.keepalive) {
         RAD_TRY(rad_dev_set(o.helper_dev));

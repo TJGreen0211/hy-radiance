@@ -6261,7 +6261,11 @@ int Engine::open_helpers() {
          * ~10 % a step; kept awake, all of c1-c8 and 5 x 100K within +3 % of K = 0 (E-01a). */
         o.keepalive = true;
         if (const char* v = std::getenv("RADIANCE_HELPER_KEEPALIVE"); v && !std::strcmp(v, "0")) o.keepalive = false;
-        if (const char* v = std::getenv("RADIANCE_HELPER_SIDE"); v && !std::strcmp(v, "0")) o.side = false;
+        /* Off unless RADIANCE_HELPER_SIDE=1: a fifth compute queue on the rank card oversubscribes its
+         * four slots, and on about half of starts the copy-out's queue was the one left unmapped:
+         * every handshake went out ~300 us late, c1-c8 ~25 % slower. On the rank's queue: 12/12
+         * starts fast, no cost (D-21). */
+        o.side = env_on("RADIANCE_HELPER_SIDE");
         o.ops = helper_ops_ && helper_ops_->ready() ? helper_ops_.get() : nullptr;
         auto link = std::make_unique<HelperLink>();
         if (const int rc = link->open(o); rc < 0) {

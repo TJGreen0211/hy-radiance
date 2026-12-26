@@ -11,8 +11,10 @@
  *   moe_scatter_inv    the local ids sorted by expert
  *   moe_gemm_iqr       gate_up (i8a8h, u4 IQR), whole experts: N 2F, K n_embd
  *   swiglu_clamped     the limit the rank uses
- *   had_quant_act_i8g  group 128
- *   moe_gemm_w4a8i8    down (w4nl64a8i8h): N n_embd, K F
+ *   had_quant_act_i8g  group 128 (had_quant_act_fp8 for a five-bit down projection)
+ *   moe_gemm_w4a8i8    down (w4nl64a8i8h): N n_embd, K F; or moe_gemm_w4a8 (w5nl64a8h) against
+ *                      the rotated E4M3 codes, as the ranks run that form (rad_block_moe_fp8.h's
+ *                      down_codebook_fp8)
  *   moe_gather_inv     the weighted sum per token, bf16 [64, n_embd]
  *   hl_put             the pass's rows into the rank's outbox, released at system scope
  *
@@ -91,6 +93,9 @@ private:
     void* lib_ = nullptr;
     const RadKernelInfo *k_sort_ = nullptr, *k_gu_ = nullptr, *k_sw_ = nullptr, *k_q_ = nullptr,
                         *k_dn_ = nullptr, *k_ga_ = nullptr;
+    /* The five-bit down projection's pair (w5nl64a8h against rotated E4M3), where libhalo has it. */
+    const RadKernelInfo *k_qf_ = nullptr, *k_dnf_ = nullptr;
+    int      dn_fp8_ = -1;         /* -1 until the first expert is seen; then 1 for w5nl64a8h */
     uint32_t dt_[4] = {};          /* the relaid buffers' dtypes (the tables' dtype) */
     int      hmax_ = 0;            /* most band experts in one layer: the GEMMs' n_expert */
     bool     built_ = false;

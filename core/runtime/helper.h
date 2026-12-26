@@ -120,7 +120,8 @@ public:
         bool probe  = false;     /* the rank waits right after its mark: times the round trip itself */
         bool timing = false;     /* stamps around the rank's wait */
         bool keepalive = false;  /* keep the helper's link out of its idle power state (ASPM L1) */
-        bool side = true;        /* the copy-out on a stream of its own (else on the rank's queue) */
+        bool side = false;       /* the copy-out on a stream of its own (else on the rank's queue): off,
+                                  * an R9700 has 4 queue slots and the engine holds 4 on the rank card */
         /* The passes the link serves and its rows' widths: decode's by default; the tall link's
          * (kHelperTall*) need the real op. */
         int     max_rows    = kHelperMaxRows;

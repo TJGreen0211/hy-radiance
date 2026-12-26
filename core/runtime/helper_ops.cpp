@@ -79,6 +79,9 @@ int HelperOps::open(const std::string& lib, const HelperGeom& g) {
     k_q_    = find("had_quant_act_i8g");
     k_dn_   = find("moe_gemm_w4a8i8");
     k_ga_   = find("moe_gather_inv_bf16");
+    k_qf_   = find("had_quant_act_fp8");
+    k_dnf_  = find("moe_gemm_w4a8");
+    if (k_dnf_ && (!k_dnf_->layout || !k_dnf_->relayout)) k_dnf_ = nullptr;
     if (!k_sort_ || !k_gu_ || !k_sw_ || !k_q_ || !k_dn_ || !k_ga_ || !k_gu_->layout || !k_gu_->relayout ||
         !k_dn_->layout || !k_dn_->relayout) {
         RAD_ERR("expert helper ops: %s lacks a row the helper runs (moe_scatter_inv_i32 %d, moe_gemm_iqr %d, "
@@ -89,15 +92,26 @@ int HelperOps::open(const std::string& lib, const HelperGeom& g) {
     return RAD_OK;
 }
 
-/* The GEMM's parameters, as the rank declares them (rad_block_moe_fp8.h) at whole experts. */
-static std::vector<RadParam> gemm_params(bool up, const HelperGeom& g, int64_t n_expert) {
+/* The GEMM's parameters, as the rank declares them (rad_block_moe_fp8.h) at whole experts. A
+ * five-bit down projection (`fp8`) reads rotated E4M3 codes: dtype w5nl64a8h and no `a_group`, the
+ * parameter the rank states to the int8 rows alone. */
+static std::vector<RadParam> gemm_params(bool up, const HelperGeom& g, int64_t n_expert, bool fp8 = false) {
     const int64_t N = up ? 2 * g.ff : g.n_embd, K = up ? g.n_embd : g.ff;
-    return { pi("M", g.rows), pi("N", N), pi("K", K), pi("n_expert", n_expert),
+    std::vector<RadParam> p = { pi("M", g.rows), pi("N", N), pi("K", K), pi("n_expert", n_expert),
              pi("top_k", g.top_k), pi("group", 128), ps("a_order", up ? "token" : "sorted"),
-             ps("dtype", up ? "i8a8h" : "w4nl64a8i8h"), pi("N_odd", N), pi("K_odd", K),
-             pi("parts", up ? 2 : 1), pi("a_group", 128),
-             /* the chain's gather never reads a dropped slot's row: libhalo leaves them unwritten */
-             pi("zero_tail", 0) };
+             ps("dtype", up ? "i8a8h" : fp8 ? "w5nl64a8h" : "w4nl64a8i8h"), pi("N_odd", N), pi("K_odd", K),
+             pi("parts", up ? 2 : 1) };
+    if (up || !fp8) p.push_back(pi("a_group", 128));
+    /* the chain's gather never reads a dropped slot's row: libhalo leaves them unwritten */
+    p.push_back(pi("zero_tail", 0));
+    return p;
+}
+
+/* Whether a down entry is the five-bit codebook (u5 codes): the ranks run it against rotated E4M3. */
+static bool down_is_w5(const RadFile& f, const RadFileEntry& e) {
+    const RadEncoding& enc = f.encoding(e);
+    const int at = rad_enc_find(&enc, "codes");
+    return at >= 0 && enc.plane[at].dtype == RAD_U5;
 }
 
 /* One buffer: its planes from the container, the row's layout, and with `dst` the relaid bytes. */
@@ -150,8 +164,24 @@ int HelperOps::expert_bytes(const RadFile& f, int layer, int expert, int64_t byt
         const bool up = b < 2;
         const RadFileEntry* e = entry_of(f, layer, expert, up ? 0 : 1);
         if (!e) return RAD_E_NOTFOUND;
+        if (!up) {
+            const int w5 = down_is_w5(f, *e) ? 1 : 0;
+            if (dn_fp8_ < 0) {
+                if (w5 && (!k_qf_ || !k_dnf_)) {
+                    RAD_ERR("expert helper ops: layer %d expert %d's down projection is five-bit; the helper's "
+                            "library lacks had_quant_act_fp8 or moe_gemm_w4a8", layer, expert);
+                    return RAD_E_UNSUPPORTED;
+                }
+                const_cast<HelperOps*>(this)->dn_fp8_ = w5;
+            } else if (dn_fp8_ != w5) {
+                RAD_ERR("expert helper ops: layer %d expert %d's down projection is %s-bit and another's is not; "
+                        "the helper runs one form", layer, expert, w5 ? "five" : "four");
+                return RAD_E_DTYPE;
+            }
+        }
         RadLayout L;
-        const int rc = one(up ? k_gu_ : k_dn_, gemm_params(up, g_, g_.n_expert), 2 + (b & 1), f, *e,
+        const int rc = one(up ? k_gu_ : dn_fp8_ == 1 ? k_dnf_ : k_dn_,
+                           gemm_params(up, g_, g_.n_expert, !up && dn_fp8_ == 1), 2 + (b & 1), f, *e,
                            kRoles[b], &L, nullptr);
         if (rc != RAD_OK) {
             RAD_ERR("expert helper ops: layer %d expert %d's %s %s: the helper's row cannot lay it out (%s)",
@@ -175,8 +205,10 @@ int HelperOps::relayout(const RadFile& f, int layer, int expert, const uint8_t* 
         const bool up = b < 2;
         const RadFileEntry* e = entry_of(f, layer, expert, up ? 0 : 1);
         if (!e) return RAD_E_NOTFOUND;
+        if (!up && (dn_fp8_ < 0 || dn_fp8_ != (down_is_w5(f, *e) ? 1 : 0))) return RAD_E_DTYPE;
         RadLayout L;
-        const int rc = one(up ? k_gu_ : k_dn_, gemm_params(up, g_, g_.n_expert), 2 + (b & 1), f, *e,
+        const int rc = one(up ? k_gu_ : dn_fp8_ == 1 ? k_dnf_ : k_dn_,
+                           gemm_params(up, g_, g_.n_expert, !up && dn_fp8_ == 1), 2 + (b & 1), f, *e,
                            kRoles[b], &L, &out->b[b], unit, unit_off, unit_bytes);
         if (rc != RAD_OK) return rc;
         if (L.dtype != dt_[b]) return RAD_E_DTYPE;
@@ -344,10 +376,13 @@ int HelperOps::setup_rows() {
         sw_.push_back(Row{ k_sw_, { pi("M", m), pi("n", F), pf("limit", g_.limit), ps("dtype", "bf16") },
                            { mk(egu_ + r0 * 2 * F, RAD_BF16, { m, 2 * F }), mk(eff_ + r0 * F, RAD_BF16, { m, F }) } });
     }
-    q_ = Row{ k_q_, { pi("M", T), pi("n", F), pi("group", 128), ps("dtype", "bf16") },
-              { mk(eff_, RAD_BF16, { T, F }), mk(effq_, RAD_I8, { T, F }), mk(effs_, RAD_F32, { T, F / 128 }) } };
-    dn_ = Row{ k_dn_, gemm_params(false, g_, hmax_),
-               { mk(effq_, RAD_I8, { T, F }), mk(effs_, RAD_F32, { T, F / 128 }),
+    /* The gated product's codes: rotated int8, or rotated E4M3 for a five-bit down (one byte either way). */
+    const bool f8 = dn_fp8_ == 1;
+    const uint32_t qdt = f8 ? RAD_F8E4M3 : RAD_I8;
+    q_ = Row{ f8 ? k_qf_ : k_q_, { pi("M", T), pi("n", F), pi("group", 128), ps("dtype", "bf16") },
+              { mk(eff_, RAD_BF16, { T, F }), mk(effq_, qdt, { T, F }), mk(effs_, RAD_F32, { T, F / 128 }) } };
+    dn_ = Row{ f8 ? k_dnf_ : k_dn_, gemm_params(false, g_, hmax_, f8),
+               { mk(effq_, qdt, { T, F }), mk(effs_, RAD_F32, { T, F / 128 }),
                  wtab(tc + 4 * half, dt_[2], he, D, F), wtab(tc + 5 * half, dt_[3], he, D, F / 64),
                  mk(sorted_, RAD_I32, { T }), mk(eoff_, RAD_I32, { hmax_ + 1 }),
                  wtab(tc + 6 * half, dt_[2], ho, D, F), wtab(tc + 7 * half, dt_[3], ho, D, F / 64),
