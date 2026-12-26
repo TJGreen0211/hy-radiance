@@ -737,7 +737,8 @@ struct PCBinding final : IPrefixCache {
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
          * The slot rides along so the session row knows which adapter answered last. */
         media_keys(r, &mm_, salt_id);
-        return m->insert(r.id, toks_, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
+        return m->insert(r.id, toks_, mm_, blocks, n_tokens, r.session_label, r.lora_slot,
+                         r.cache_retain);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */

@@ -916,6 +916,45 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    layout match, then delete it. Nothing is written while\n"
                 "                                    serving. Needs --prefix-cache-mib",
                 &Config::prefix_cache_save, "off"),
+        opt_int_s("--prefix-cache-retain-ttl", "S",
+                "the same for a conversation whose requests carry\n"
+                "                                    X-Radiance-Cache: retain, which is also always written to\n"
+                "                                    --prefix-cache-dir and kept there first (default 0: as\n"
+                "                                    --prefix-cache-ttl; never shorter)",
+                &Config::prefix_cache_retain_ttl, 0, INT32_MAX, "0 (as --prefix-cache-ttl)"),
+        opt_str("--prefix-cache-dir", "DIR",
+                "keep the prefix cache across restarts: written to DIR at a\n"
+                "                                    clean stop (and when idle, --prefix-cache-flush-s), read\n"
+                "                                    back lazily at the next start. Holds conversation content\n"
+                "                                    unencrypted. Needs --prefix-cache-mib; not with\n"
+                "                                    --prefix-cache-save. Off by default",
+                &Config::prefix_cache_dir, "none (off)"),
+        opt_int_z("--prefix-cache-dir-mib", "N",
+                "the most --prefix-cache-dir holds, in MiB; least recently\n"
+                "                                    used first out. 0 (default): --prefix-cache-mib plus the\n"
+                "                                    checkpoint store",
+                &Config::prefix_cache_dir_mib, 0, INT32_MAX, "0 (the host tier and the checkpoint store)"),
+        opt_int_s("--prefix-cache-flush-s", "S",
+                "write what is new to --prefix-cache-dir once the server has\n"
+                "                                    been idle and S seconds have passed since the last write\n"
+                "                                    (default 600), so a crash loses little. 0: only at a stop",
+                &Config::prefix_cache_flush_s, 0, INT32_MAX, "0 (only at a stop)"),
+        opt_int_z("--prefix-cache-dir-write-mib-per-hour", "N",
+                "what idle flushes may write to --prefix-cache-dir\n"
+                "                                    in an hour (default 4096; 0 unbounded); the rest waits",
+                &Config::prefix_cache_dir_write_mib_per_hour, 0, INT32_MAX, "0 (unbounded)"),
+        opt_int_s("--prefix-cache-lrfu-half-life-s", "S",
+                "half-life of the LRFU score that orders and admits\n"
+                "                                    --prefix-cache-dir (default 21600)",
+                &Config::prefix_cache_lrfu_half_life_s, 1, INT32_MAX),
+        opt_int("--prefix-cache-dir-long-tokens", "N",
+                "a conversation this long goes to disk without a reuse\n"
+                "                                    (default 32768; 0: only reused items)",
+                &Config::prefix_cache_dir_long_tokens, 0, INT32_MAX),
+        opt_int_s("--prefix-cache-dir-active-s", "S",
+                "at a clean stop, also write what was used in the last S\n"
+                "                                    seconds (default 3600; 0: only what earned it)",
+                &Config::prefix_cache_dir_active_s, 0, INT32_MAX),
         opt_str("--prefill-model", "NAME",
                 "disaggregated prefill: prompts of this model are computed by\n"
                 "                                    the model NAME (the same container on other cards) and\n"
@@ -1896,9 +1935,8 @@ bool diagnose_removed_flag(const std::string& a) {
         RAD_ERR("--prefix-cache-host-mib was renamed: use --prefix-cache-mib");
         return true;
     }
-    if (a == "--prefix-cache-dir" || a == "--prefix-cache-disk-mib") {
-        RAD_ERR("%s was removed: the prefix cache is kept in VRAM and host memory only "
-                "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
+    if (a == "--prefix-cache-disk-mib") {
+        RAD_ERR("--prefix-cache-disk-mib was renamed: use --prefix-cache-dir-mib");
         return true;
     }
     if (a == "--mixed-step-target-ms" || a == "--long-prefill-token-threshold" ||
@@ -2006,6 +2044,11 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
         RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
                 "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (!c->prefix_cache_dir.empty() && !c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-dir and --prefix-cache-save both keep the cache across restarts: "
+                "use one");
         return RAD_E_INVAL;
     }
     if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {

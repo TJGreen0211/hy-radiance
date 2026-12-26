@@ -27,6 +27,7 @@
 #include "diag/diag.h"
 #include "mem/ckpt_store.h"
 #include "mem/parcel.h"
+#include "mem/pcstore.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
@@ -1439,6 +1440,35 @@ private:
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
      * kernel reads a snapshot; it is only copied back into a sequence's state. */
     CheckpointStore ck_store_;
+    /* --prefix-cache-dir (engine_pcache.cpp, core/mem/pcstore.h): the cache across restarts.
+     * Null when off. Used on the step thread only. */
+    std::unique_ptr<PrefixStore> pstore_;
+    uint64_t pstore_last_ns_ = 0;
+    int64_t  pstore_seen_ = -1;
+    /* --prefix-cache-dir-write-mib-per-hour: a token bucket of one hour's bytes; the stop's
+     * write may take it below zero. The last hour's writes, for the metric. */
+    double   pstore_bucket_ = 0;
+    uint64_t pstore_bucket_ns_ = 0;
+    uint64_t pstore_compact_ns_ = 0;
+    std::deque<std::pair<uint64_t, int64_t>> pstore_hour_;
+    SchedMetrics::Disk pstore_m_;
+    void pcache_publish_metrics();
+    std::string pcache_key_text();
+    int  pcache_open();
+    int64_t pcache_activity() const;
+    void pcache_page_in(const Request& req);
+    /* `keep_only`: admit only kept items (PcPolicy::keep_only), the busy server's flush. */
+    void pcache_flush(bool final, bool keep_only = false);
+    void pcache_tick(uint64_t now_ns);
+    /* A busy server is never idle long enough for pcache_tick: kept conversations (requests
+     * with X-Radiance-Cache: retain) are written every --prefix-cache-flush-s anyway, and only
+     * they, so the step thread pays for the app's new bytes and not for everything new. */
+    void pcache_busy_tick(uint64_t now_ns);
+    uint64_t pstore_keep_last_ns_ = 0;
+    int64_t  pstore_keep_seen_ = 0;
+    /* --prefix-cache-retain-ttl as it applies: never shorter than --prefix-cache-ttl, and 0
+     * (never) with it. */
+    int64_t keep_ttl_s() const;
     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
     int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);

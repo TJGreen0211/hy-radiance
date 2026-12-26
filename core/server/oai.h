@@ -95,6 +95,9 @@ struct OaiRequest {
     /* The client's conversation name (OpenRouter's `session_id`), "" if none; only a label on
      * /sessions. */
     std::string session_label;
+    /* X-Radiance-Cache: retain on the HTTP request (Server::serve): keep this conversation's
+     * cache (Request::cache_retain). */
+    bool cache_retain = false;
     /* The build, as OpenAI's and llama.cpp's `system_fingerprint`. */
     std::string system_fingerprint;
 
@@ -390,6 +393,10 @@ struct KeyPolicy {
     std::vector<std::string> inert, inert_prefixes;
     std::vector<std::string> guarded;   /* refused unless at their neutral value */
 };
+/* Whether an X-Radiance-Cache header value asks for the conversation to be kept: `retain`, in
+ * any case, with surrounding blanks. Anything else, empty included, is the default. */
+bool cache_retain_asked(const std::string& header_value);
+
 KeyPolicy request_key_policy();
 
 /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
