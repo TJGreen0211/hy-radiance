@@ -353,12 +353,14 @@ TEST(the_pool_size_flags_are_gone_and_say_what_replaced_them) {
 }
 
 TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
-    /* The prefix cache has no disk tier. A launch line naming the disk tier, or the host tier's
-     * old flag name, is refused. */
-    for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib", "--prefix-cache-dir" }) {
+    /* The old disk tier's size flag and the host tier's old flag name are refused
+     * (--prefix-cache-dir is the store on disk again, with --prefix-cache-dir-mib). */
+    for (const char* f : { "--prefix-cache-host-mib", "--prefix-cache-disk-mib" }) {
         Config c;
         CHECK_EQ(parse({ f, "4096" }, &c), RAD_E_INVAL);
     }
+    Config both;
+    CHECK_EQ(parse({ "--prefix-cache-dir", "/srv/kv", "--prefix-cache-save", "/c.pcs" }, &both), RAD_E_INVAL);
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefix_cache_mib, 0ll);
@@ -714,6 +716,11 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--handoff-min-tokens", { "2048" } },
         { "--handoff-mixed-quant", {} },
         { "--prefill-model", { "pre" } },
+        { "--prefix-cache-retain-ttl", { "259200" } },
+        { "--prefix-cache-dir", { "/srv/kv" } }, { "--prefix-cache-dir-mib", { "1024" } },
+        { "--prefix-cache-flush-s", { "30" } },
+        { "--prefix-cache-dir-write-mib-per-hour", { "1024" } }, { "--prefix-cache-lrfu-half-life-s", { "3600" } },
+        { "--prefix-cache-dir-long-tokens", { "16384" } }, { "--prefix-cache-dir-active-s", { "600" } },
         { "--placement", { "all_vram" } }, { "--checkpoint-interval", { "256" } },
         { "--prefill-span", { "2" } },
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
@@ -723,6 +730,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
+        { "--expert-helpers", { "0000:13:00.0" } },
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },

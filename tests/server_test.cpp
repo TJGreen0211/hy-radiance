@@ -8452,5 +8452,18 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
         CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
     }
 }
+/* X-Radiance-Cache: retain asks for the conversation to be kept (Server::serve): the one word,
+ * in any case, blanks around it allowed. Anything else is the default. */
+TEST(x_radiance_cache_retain_is_read_in_any_case_and_nothing_else_is) {
+    CHECK(cache_retain_asked("retain"));
+    CHECK(cache_retain_asked("Retain"));
+    CHECK(cache_retain_asked(" RETAIN\t"));
+    CHECK(!cache_retain_asked(""));
+    CHECK(!cache_retain_asked("retained"));
+    CHECK(!cache_retain_asked("no-retain"));
+    CHECK(!cache_retain_asked("re tain"));
+    CHECK(!cache_retain_asked("retain, retain"));
+}
+
 
 RAD_TEST_MAIN()
