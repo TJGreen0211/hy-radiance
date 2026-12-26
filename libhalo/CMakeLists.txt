@@ -24,7 +24,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx115")
+# The RX 7900 XTX (gfx1100) as well: the expert helper (core/runtime/helper_ops.cpp) runs these
+# rows on it directly. rad_plugin_open still declines on a box with no gfx115x card, so the engine's
+# loader keeps libr3d for gfx110x; only the helper opens this library there.
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx115" "^gfx1100$")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
     "libhalo: RDNA 3.5 (gfx115x) only, and this build targets ${RAD_GPU_TARGETS} -- not built")

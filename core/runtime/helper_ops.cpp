@@ -66,11 +66,23 @@ int HelperOps::open(const std::string& lib, const HelperGeom& g) {
         RAD_ERR("expert helper ops: %s exports no kernel table", lib.c_str());
         return RAD_E_NOTFOUND;
     }
+    /* The hardware-neutral rows moved to libgeneric (2.13): the same directory as libhalo. */
+    const size_t slash = lib.rfind('/');
+    const std::string glib = (slash == std::string::npos ? std::string() : lib.substr(0, slash + 1)) +
+                             "libgeneric.so";
+    gen_ = dlopen(glib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    const CountFn gcnt = gen_ ? (CountFn)dlsym(gen_, "rad_kernel_count") : nullptr;
+    const AtFn gat = gen_ ? (AtFn)dlsym(gen_, "rad_kernel_at") : nullptr;
     auto find = [&](const char* name) -> const RadKernelInfo* {
         for (int i = 0; i < cnt(); ++i) {
             const RadKernelInfo* k = at(i);
             if (k && k->name && !std::strcmp(k->name, name)) return k;
         }
+        if (gcnt && gat)
+            for (int i = 0; i < gcnt(); ++i) {
+                const RadKernelInfo* k = gat(i);
+                if (k && k->name && !std::strcmp(k->name, name)) return k;
+            }
         return nullptr;
     };
     k_sort_ = find("moe_scatter_inv_i32");
@@ -464,6 +476,8 @@ void HelperOps::close() {
     for (void* p : allocs_) rad_dev_free(p, RAD_MEM_DEVICE);
     allocs_.clear();
     built_ = false;
+    if (gen_) dlclose(gen_);
+    gen_ = nullptr;
     if (lib_) dlclose(lib_);
     lib_ = nullptr;
 }
