@@ -1,0 +1,14 @@
+# Keep ASPM L1 off on the RX 7900 XTX expert helper's link (E-01): the card (0000:13:00.0) and the
+# bridge above it (0000:11:00.0). With L1 on, a handshake after >= 1 ms idle pays ~220 us to wake
+# the link; the server's keep-alive covers it, this makes it unnecessary.
+#
+# Install (root):
+#   sudo cp 99-radiance-xtx-aspm.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+#   sudo udevadm trigger --action=add --subsystem-match=pci
+# Check:
+#   cat /sys/bus/pci/devices/0000:13:00.0/link/l1_aspm /sys/bus/pci/devices/0000:11:00.0/link/l1_aspm
+#
+# If the card moves to another slot its address changes: update both lines (lspci -t shows the bridge).
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:11:00.0", ATTR{link/l1_aspm}="0"
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:13:00.0", ATTR{link/l1_aspm}="0"

@@ -1,0 +1,26 @@
+phase 1: prefill 5 sessions one after another
+  agent 0: 100669 tokens, 28.3 s
+  agent 1: 100670 tokens, 28.5 s
+  agent 2: 100671 tokens, 28.8 s
+  agent 3: 100669 tokens, 29.2 s
+  agent 4: 100670 tokens, 29.7 s
+phase 2: 5 agents decode 384 tokens each from their ~100K contexts
+  5 agents: 1920 tokens in 15.1 s = 127.5 tok/s aggregate, 25.5 a stream
+    agent 0: prompt 100669 gen 384 in 12.1 s
+    agent 1: prompt 100670 gen 384 in 11.9 s
+    agent 2: prompt 100671 gen 384 in 12.4 s
+    agent 3: prompt 100669 gen 384 in 15.1 s
+    agent 4: prompt 100670 gen 384 in 14.9 s
+  pure decode, all agents live: 129 steps (0 with prefill) in 10.5 s = 81.7 ms a step; hit 91.18%, 469.4 host reads a step a card; vram units 11457 pinned 9535; kv 58% (504,852 tokens); staged 0.00 GiB
+  whole phase: 202 steps (1 with prefill) in 14.6 s = 72.1 ms a step; hit 91.13%, 399.0 host reads a step a card; vram units 11465 pinned 9527; kv 23% (202,072 tokens); staged 0.00 GiB
+phase 3: 5 agents decode 768 tokens each; a cold 40K prompt arrives after 4 s
+  5 agents: 3840 tokens in 42.9 s = 89.4 tok/s aggregate, 17.9 a stream
+    agent 0: prompt 100669 gen 768 in 42.9 s
+    agent 1: prompt 100670 gen 768 in 37.5 s
+    agent 2: prompt 100671 gen 768 in 37.7 s
+    agent 3: prompt 100669 gen 768 in 37.6 s
+    agent 4: prompt 100670 gen 768 in 38.0 s
+    cold 40K prompt under load: 40400 tokens, 26.7 s to first token
+  pure decode, all agents live: 257 steps (0 with prefill) in 36.2 s = 140.7 ms a step; hit 84.99%, 817.6 host reads a step a card; vram units 11105 pinned 9887; kv 58% (506,744 tokens); staged 213.87 GiB
+  while the cold prompt prefills: 101 steps (0 with prefill) in 24.6 s = 243.7 ms a step; hit 75.54%, 1488.2 host reads a step a card; vram units 7914 pinned 13078; kv 63% (545,604 tokens); staged 192.75 GiB
+  whole phase: 424 steps (1 with prefill) in 42.7 s = 100.7 ms a step; hit 86.07%, 558.8 host reads a step a card; vram units 11147 pinned 9845; kv 12% (101,440 tokens); staged 213.87 GiB
