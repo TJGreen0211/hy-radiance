@@ -62,6 +62,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace rad {
@@ -122,10 +123,11 @@ public:
      * for one: once published, the request has stopped writing it. `depth` is the entry's block
      * index in its chain; among entries used at the same moment the deeper one is worth less. */
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                   int64_t depth = 0);
-    /* Batched note_used across a full published chain under a single mutex acquisition. */
+                   int64_t depth = 0, bool keep = false);
+    /* Batched note_used across a full published chain under a single mutex acquisition; `keep`
+     * marks every block of it kept (X-Radiance-Cache: retain), as note_used's. */
     void note_used_batch(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
-                         int64_t n, uint64_t now_ns);
+                         int64_t n, uint64_t now_ns, bool keep = false);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
@@ -191,8 +193,18 @@ public:
     /* ---------------- expiry ----------------
      *
      * Host records unused since `cutoff_ns`, oldest first, up to `max` (--prefix-cache-ttl). The
-     * cache drops each one; records with a job out are not listed and are reconsidered later. */
+     * cache drops each one; records with a job out are not listed and are reconsidered later.
+     * Ignores the keep mark: the plain form, for a cache with nothing kept. */
     void expired(uint64_t cutoff_ns, size_t max, std::vector<BlockHash>* out) const;
+    /* The same with kept records (note_used's `keep`, --prefix-cache-retain-ttl). Every host
+     * record unused since `cutoff_ns` is handled, so the walk never revisits one:
+     *   - a record that is not kept, or kept but unused since `keep_cutoff_ns`, goes (`gone`);
+     *   - a kept one the store on disk holds gives up its host copy here and stays as a disk
+     *     record (counted in `to_disk`), so old app conversations leave host memory to the rest;
+     *   - a kept one the store has not taken goes too: it had the whole TTL to reach the disk.
+     * The cache drops what lands in `gone`. `keep_cutoff_ns` is at most `cutoff_ns`. */
+    void expired_keep(uint64_t cutoff_ns, uint64_t keep_cutoff_ns, std::vector<BlockHash>* gone,
+                      int64_t* to_disk);
 
     /* A promotion for a lookup that hit off-device. False when the entry is not in host memory or
      * has a job out. */
@@ -226,6 +238,42 @@ public:
     int64_t  ckpt_bytes() const { return cfg_.ckpt_bytes; }
     int64_t  ckpt_slots() const { return cfg_.ckpt_slots; }
 
+    /* ---------------- the store on disk (core/mem/pcstore.h, --prefix-cache-dir) ----------------
+     *
+     * A record whose bytes the store holds is `disk`: either beside its host copy (the two are the
+     * same bytes, so dropping the host copy for room loses nothing) or, with no host slot, as its
+     * only copy (a disk record: tier Host, host_slot -1, on no list). A lookup reaches a disk
+     * record like any off-device one (resident_off_device); the engine reads it into a host slot
+     * (page_in_slot, page_in_done) before the promotion, which needs a slot. New bytes in the host
+     * slot (a write-back landing, a rebind) clear the flag. */
+    void add_disk(const BlockHash& key, uint64_t used_ns, int64_t depth, bool keep = false);
+    bool disk_only(const BlockHash& key) const;
+    /* A host slot for a disk record's bytes. A full arena gives up the host copy of the least
+     * valuable record the store also holds, which becomes a disk record; RAD_E_FULL when there
+     * is none. The record is pending until page_in_done. */
+    int  page_in_slot(const BlockHash& key, int32_t* slot);
+    /* The read landed (ok) or failed: on failure the slot goes back and the record is erased, and
+     * the caller drops the cache entry (PrefixCache::drop_offdevice). */
+    void page_in_done(const BlockHash& key, int32_t slot, bool ok, uint64_t now_ns);
+    struct PersistView {
+        int32_t  host_slot = -1;
+        bool     disk = false;
+        bool     pending = false;
+        bool     keep = false;
+        uint64_t used_ns = 0;
+        int64_t  depth = 0;
+        KVTier   tier = KVTier::Device;
+    };
+    bool persist_view(const BlockHash& key, PersistView* v) const;
+    /* After a flush: the store holds this record's bytes, or no longer holds them. A disk record
+     * the store dropped is erased; true when that happened, so the caller drops the entry. */
+    void set_disk(const BlockHash& key);
+    bool clear_disk(const BlockHash& key);
+    void*  host_ptr(int32_t slot) const { return slot >= 0 ? arena_.at(slot) : nullptr; }
+    /* Every block of the stored conversations at least `min_tokens` long (the store's admission
+     * of long sessions). */
+    void long_chains(int64_t min_tokens, std::unordered_set<BlockHash, BlockHashHash>* out) const;
+
     /* ---------------- the session view ----------------
      *
      * The cache is keyed by block; a session is one published chain, the blocks one request
@@ -241,6 +289,7 @@ public:
         uint64_t    first_seen_ns = 0;
         uint64_t    last_used_ns = 0;
         int64_t     on_device = 0, on_host = 0;                /* blocks, by tier */
+        int64_t     on_disk = 0;                               /* only in the store on disk */
         /* Linear state on a hybrid model, counted apart from blocks: a snapshot is thousands of
          * blocks' worth of bytes and there are only --checkpoint-slots of them. */
         int64_t     snapshots = 0;                             /* this session holds */
@@ -318,6 +367,9 @@ public:
         /* `host_drops` is entries the full arena gave up; `held_back` copies it did not take,
          * because every host entry was worth as much (their entries stay in VRAM only). */
         int64_t host_drops = 0, failures = 0, held_back = 0;
+        /* Host copies given up because the store on disk holds the same bytes, and disk records
+         * read back into a host slot (--prefix-cache-dir). */
+        int64_t to_disk_only = 0, paged_in = 0;
         int64_t host_bytes = 0;
         int64_t host_hits = 0;
         /* Step-thread host time under the scheduler's lock: restores issued at admission, and
@@ -338,13 +390,19 @@ private:
     friend class PrefixCache;
 
     /* The host list's order, least valuable first: least recently used, and among entries used
-     * at the same moment (a chain is stamped with one clock) the deepest. */
+     * at the same moment (a chain is stamped with one clock) the deepest. A kept record the store
+     * on disk does not hold yet (`first`) outranks every other: a capacity drop or a refused
+     * copy takes anything else before it, so an app conversation's bytes stay in host memory
+     * until the next flush has them. Once on disk it is ordered like any other, since losing its
+     * host copy then loses nothing. */
     struct LruKey {
         uint64_t used_ns = 0;
         int64_t  depth = 0;
+        bool     first = false;
     };
     struct LruOrder {
         bool operator()(const LruKey& a, const LruKey& b) const {
+            if (a.first != b.first) return !a.first;
             return a.used_ns != b.used_ns ? a.used_ns < b.used_ns : a.depth > b.depth;
         }
     };
@@ -364,6 +422,12 @@ private:
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
         uint8_t  wb_fails = 0;      /* consecutive WriteBack failures (capped to avoid spin-storm) */
+        bool     disk    = false;   /* the store on disk holds these bytes (add_disk) */
+        /* A request asked for it to be kept (X-Radiance-Cache: retain): first in line for a host
+         * copy until the store holds it (LruKey::first). Never cleared. */
+        bool     keep    = false;
+        /* On disk_lru_ as well: listed with `disk` set; `dit` is valid. */
+        bool     dlisted = false;
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
         uint64_t reborn_ns = 0;
@@ -374,7 +438,14 @@ private:
         int32_t  ck_slot = -1;
         int64_t  ck_pos = 0;
         HostLru::iterator it;
+        HostLru::iterator dit;
     };
+    LruKey key_of(const Rec& r) const { return LruKey{ r.used_ns, r.depth, r.keep && !r.disk }; }
+    /* Sets `disk` on a record, refiling a listed one: both its place on host_lru_ (a kept record
+     * loses its precedence once stored) and its membership of disk_lru_ follow the flag. */
+    void set_disk_flag(const BlockHash& key, Rec& r, bool disk);
+    /* Gives up the host copy of a listed record the store holds; it becomes a disk record. */
+    void to_disk_only(Rec& r);
 
     /* Blocks in VRAM with no host copy yet. */
     bool wants_copy(const Rec& r) const;
@@ -388,7 +459,7 @@ private:
     void relist(const BlockHash& key, Rec& r);
     void touch(const BlockHash& key, Rec& r, uint64_t now_ns);
     void note_used_locked(const BlockHash& key, const std::vector<int32_t>& blocks,
-                          uint64_t now_ns, int64_t depth);
+                          uint64_t now_ns, int64_t depth, bool keep = false);
     void forget_locked(const BlockHash& key);
     bool droppable_locked(const BlockHash& key) const;
     bool no_copy_coming_locked(const BlockHash& key) const;
@@ -448,6 +519,11 @@ private:
      * arrival order: a record arrives when its VRAM copy goes, which says nothing about its last
      * use. */
     HostLru host_lru_;
+    /* The listed records the store on disk also holds, in the same order: the ones whose host copy
+     * can go for nothing. page_in_slot takes room from here in one step; walking host_lru_ for
+     * them instead cost one pass over the whole tier per entry read while the tier was full and
+     * little of it was stored (a 345K-token restore held the step loop for 3 to 4 minutes). */
+    HostLru disk_lru_;
     /* Work queues in arrival order. Each key appears at most once (the Rec's flag says so); a
      * key whose record changed is skipped when reached rather than searched for. */
     std::deque<BlockHash> wb_q_;       /* records wanting a host copy */
