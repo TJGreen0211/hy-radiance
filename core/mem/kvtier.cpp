@@ -215,11 +215,11 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
 }
 
 void IdleTiers::note_used_batch(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
-                                int64_t n, uint64_t now_ns, bool keep) {
+                                int64_t n, uint64_t now_ns, const uint8_t* keep) {
     if (!host_on() || !keys || !blocks || n <= 0) return;
     std::lock_guard lk(mu_);
     for (int64_t b = 0; b < n; ++b)
-        note_used_locked(keys[b], *blocks[b], now_ns, b, keep);
+        note_used_locked(keys[b], *blocks[b], now_ns, b, keep && keep[b]);
 }
 
 void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {

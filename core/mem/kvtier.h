@@ -125,9 +125,9 @@ public:
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
                    int64_t depth = 0, bool keep = false);
     /* Batched note_used across a full published chain under a single mutex acquisition; `keep`
-     * marks every block of it kept (X-Radiance-Cache: retain), as note_used's. */
+     * (null, or one flag a block) marks a block kept (X-Radiance-Cache: retain), as note_used's. */
     void note_used_batch(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
-                         int64_t n, uint64_t now_ns, bool keep = false);
+                         int64_t n, uint64_t now_ns, const uint8_t* keep = nullptr);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
