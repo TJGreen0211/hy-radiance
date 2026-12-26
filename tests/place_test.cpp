@@ -3854,6 +3854,191 @@ TEST(the_stager_enters_a_layer_at_its_first_issued_op_when_the_declared_first_is
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
+/* E-01f: units an expert helper computes on prefill are left on the host. With a unit's bit set in
+ * the skip mask the stager copies the rest of its layer and not it, so the op reads it in place (the
+ * ranks drop it from the sort and never do); the mask is read at each pass, so clearing the bit
+ * (a refresh) stages it again. */
+TEST(the_stager_leaves_the_helpers_units_on_the_host) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    std::vector<rad_weight> p0;
+    for (rad_weight w : l0)
+        if (plan.weight[w].tier == Tier::HostPinned) p0.push_back(w);
+    REQUIRE(p0.size() >= 2);
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+    const int64_t half = align_up(1 * MiB, RAD_ALIGN_UNIT) * 8;
+    std::vector<char> region((size_t)(2 * half));
+    auto staged = [&](rad_weight w) {
+        const char* p = (const char*)m.residency()->lookup(w)->ptr;
+        return p >= region.data() && p < region.data() + 2 * half;
+    };
+
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, 2 * half, 64));
+    REQUIRE(st.enabled());
+    /* The helper's expert: the first pooled unit of layer 0, bit 3 of a one-word mask. */
+    std::vector<uint32_t> mask(1, 1u << 3);
+    std::vector<int32_t> bit(plan.units.size(), -1);
+    bit[(size_t)plan.weight[p0[0]].unit] = 3;
+    st.set_skip(&mask, bit);
+    st.set_ring(st.ring_full());
+
+    RadBatch b{};
+    b.n_tok = 128;
+    bool resync = false;
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    CHECK(!staged(p0[0]));
+    CHECK(m.residency()->lookup(p0[0])->ptr == home[p0[0]]);
+    for (size_t i = 1; i < p0.size(); ++i) CHECK(staged(p0[i]));
+    CHECK_OK(st.end_pass(compute));
+
+    mask[0] = 0;   /* the refresh: the ranks compute it again */
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    for (rad_weight w : p0) CHECK(staged(w));
+    CHECK_OK(st.end_pass(compute));
+    for (rad_weight w : p0) CHECK(m.residency()->lookup(w)->ptr == home[w]);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
+/* E-01h: past the kept share the helper's band has no copy on the rank. Those units cost the host
+ * pool nothing, are never promoted, all point at one zeroed region, and the prefill stager never
+ * copies them; the kept one stays an ordinary pooled band unit. */
+TEST(the_helpers_own_units_have_no_copy_on_the_rank) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0", l0, false);
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    auto plan_with = [&](int64_t keep, Plan* p) {
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        in.helper_bytes = (int64_t)1 << 40;
+        in.n_trunk_layers = 2;
+        in.helper_keep = keep;
+        return Planner(in).plan(p);
+    };
+    Plan all, plan;
+    CHECK_OK(plan_with(-1, &all));
+    CHECK_OK(plan_with(1, &plan));
+    REQUIRE(plan.dynamic);
+
+    int64_t band = 0, alone = 0, kept = 0, pooled_all = 0, pooled = 0;
+    for (const MoveUnit& mu : all.units) {
+        CHECK(!mu.helper_only);
+        if (mu.helper) ++band;
+    }
+    REQUIRE(band >= 3);
+    for (size_t u = 0; u < plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[u];
+        CHECK_EQ(mu.helper, all.units[u].helper);   /* the same band either way */
+        if (mu.helper_only) {
+            ++alone;
+            CHECK(mu.helper);
+            CHECK(!mu.movable);
+        } else if (mu.helper) {
+            ++kept;
+            CHECK(mu.movable);
+        }
+    }
+    CHECK_EQ(kept, 1);
+    CHECK_EQ(alone, band - 1);
+    CHECK_EQ(plan.helper_only_units, alone);
+    CHECK(plan.helper_only_bytes > 0);
+    CHECK_EQ(all.totals.bytes[(int)Tier::HostPinned] - plan.totals.bytes[(int)Tier::HostPinned],
+             plan.helper_only_bytes);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+    const void* zero = nullptr;
+    std::vector<rad_weight> own, kept_w;
+    for (rad_weight w : l0) {
+        const MoveUnit& mu = plan.units[(size_t)plan.weight[w].unit];
+        const void* p = m.residency()->lookup(w)->ptr;
+        if (mu.helper_only) {
+            REQUIRE(p != nullptr);
+            if (!zero) zero = p;
+            CHECK(p == zero);
+            for (int k = 0; k < 64; ++k) CHECK_EQ(((const uint8_t*)p)[k * 4096], 0);
+            own.push_back(w);
+        } else if (plan.weight[w].tier == Tier::HostPinned) {
+            CHECK(p != zero);
+            ++pooled;
+        }
+    }
+    for (rad_weight w : l0)
+        if (all.weight[w].tier == Tier::HostPinned) ++pooled_all;
+    REQUIRE(!own.empty());
+    CHECK_EQ(pooled + (int64_t)own.size(), pooled_all);
+
+    /* No skip mask: the stager still leaves them (they have nothing to copy from). */
+    const int64_t half = align_up(1 * MiB, RAD_ALIGN_UNIT) * 8;
+    std::vector<char> region((size_t)(2 * half));
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), nullptr, 2 * half, 64));
+    REQUIRE(st.enabled());
+    st.set_ring(st.ring_full());
+    RadBatch b{};
+    b.n_tok = 128;
+    bool resync = false;
+    CHECK(st.begin_pass(&b));
+    CHECK_OK(st.before_op(0, compute, &resync));
+    for (rad_weight w : own) CHECK(m.residency()->lookup(w)->ptr == zero);
+    CHECK_OK(st.end_pass(compute));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
  * so placements lap the region and wrap. At every op, layers published at copies do not overlap;
  * at a layer's first op all its pooled units are at copies holding the pool bytes and earlier

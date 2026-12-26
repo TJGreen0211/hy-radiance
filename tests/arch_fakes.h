@@ -753,6 +753,8 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* Every op issues to the device here, as on a deployment with no host-domain library. */
+extern "C" int rad_op_domain(RadCtx* c, rad_op op) { (void)c; (void)op; return RAD_DOMAIN_DEVICE; }
 /* No helper cards here: both calls are no-ops, as on a rank paired with none. */
 extern "C" int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
                                int64_t out_row_bytes) {
