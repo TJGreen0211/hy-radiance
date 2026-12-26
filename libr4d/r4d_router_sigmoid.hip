@@ -25,6 +25,7 @@ using r4d_moesort::kMaxExpert;
 using r4d_moesort::kScatterSmall;
 using r4d_moesort::protect_of;
 using r4d_moesort::sort_place;
+using r4d_moesort::dropped;
 using r4d_moesort::wave_incl_scan_i32;
 
 __device__ __forceinline__ float r4d_fast_sigmoid(float x) {
@@ -848,7 +849,8 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_m1(
         if (gate && lane == 0u) gate[0] = 0x3f80u;
 
         const int e_loc = mine_e - base;
-        const int32_t my_pe = ((int)lane < k && e_loc >= 0 && e_loc < n_local)
+        const int32_t my_pe = ((int)lane < k && e_loc >= 0 && e_loc < n_local &&
+                               !dropped(prot.drop, e_loc))
                                   ? sort_place(e_loc, (uint32_t)n_local, prot)
                                   : -1;
         const uint32_t active_mask = __builtin_amdgcn_ballot_w32(my_pe >= 0);
@@ -914,7 +916,8 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_body(
                 }
                 const int e = sel - base;
                 if ((int)lane < k) {
-                    my_pe = (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                    my_pe = (e >= 0 && e < n_local && !dropped(prot.drop, e))
+                                ? sort_place(e, (uint32_t)n_local, prot) : -1;
                     if (my_pe >= 0) my_tk = atomicAdd(&sl.cnt[my_pe], 1);
                 }
                 if (gate && lane == 0u) gate[(long)wave * gp] = 0x3f80u;
@@ -930,7 +933,8 @@ __device__ __forceinline__ void r4d_router_sigmoid_scatter_body(
                     base;
                 if ((int)lane < k) {
                     const int32_t pe =
-                        (e >= 0 && e < n_local) ? sort_place(e, (uint32_t)n_local, prot) : -1;
+                        (e >= 0 && e < n_local && !dropped(prot.drop, e))
+                            ? sort_place(e, (uint32_t)n_local, prot) : -1;
                     const int slot = r * k + (int)lane;
                     sl.work.gen.e[slot] = pe;
                     if (pe >= 0) sl.work.gen.tk[slot] = atomicAdd(&sl.cnt[pe], 1);
@@ -1999,9 +2003,16 @@ extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     long long grows = 0;
     const long long gp = gate ? r4d_rows_pitch(gate, 1, &grows) : 0;
     if (gate && (gp < 1 || grows < m)) return R4D_NO(RAD_E_SHAPE);
+    /* The drop mask (optional, operand 9; r4d_moe_sort.h `dropped`): moe_scatter_inv's, so only
+     * with the inverse. An expert helper computes the experts it drops (E-01 D3). */
+    const RadTensor* mask = a->n_t > 9 ? r4d_opt(a, 9) : nullptr;
+    if (mask && (!inv || !mask->data || (mask->dtype != RAD_I32 && mask->dtype != RAD_U32) ||
+                 !r4d_contig(mask) || r4d_numel(mask) < (nl + 31) / 32))
+        return R4D_NO(RAD_E_SHAPE);
     Protect prot;
     const int prc = protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
+    prot.drop = mask ? (const uint32_t*)mask->data : nullptr;
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
     const int logit_bias = (int)(r4d_geti_or(a, "logit_bias", 0) != 0);
     const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
@@ -2135,9 +2146,16 @@ extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
         (inv && (!r4d_contig(inv) || r4d_numel(inv) < T)))
         return R4D_NO(RAD_E_SHAPE);
 
+    /* The drop mask (optional, operand 10; r4d_moe_sort.h `dropped`): moe_scatter_inv's, so only
+     * with the inverse. An expert helper computes the experts it drops (E-01 D3). */
+    const RadTensor* mask = a->n_t > 10 ? r4d_opt(a, 10) : nullptr;
+    if (mask && (!inv || !mask->data || (mask->dtype != RAD_I32 && mask->dtype != RAD_U32) ||
+                 !r4d_contig(mask) || r4d_numel(mask) < (nl + 31) / 32))
+        return R4D_NO(RAD_E_SHAPE);
     Protect prot;
     const int prc = protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
+    prot.drop = mask ? (const uint32_t*)mask->data : nullptr;
 
     const RsgInst* const inst = (const RsgInst*)a->instance;
     if (!inst || !inst->ctr) return R4D_NO(RAD_E_STATE);

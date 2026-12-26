@@ -230,6 +230,7 @@ extern "C" int halo_shape_router_sigmoid_gemm_topk_scatter(const RadParam* p, in
         opd((uint32_t)RAD_I32, nl + 1),
         opd((uint32_t)RAD_I32, nl),
         opd((uint32_t)RAD_I32, M * k),
+        opd_none(),   /* E-01's drop mask: optional, libr4d's alone */
     };
     RAD_SHAPE_PICK(list);
 }

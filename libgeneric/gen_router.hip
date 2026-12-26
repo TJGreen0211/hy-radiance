@@ -944,6 +944,8 @@ extern "C" int gen_rad_router_ernie_topk_scatter(const RadArgs* a, RadStream str
 }
 
 extern "C" int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
+    /* E-01's optional operand 9 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 9 && a->t && a->t[9].data) return RAD_E_UNSUPPORTED;
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];

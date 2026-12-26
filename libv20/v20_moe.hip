@@ -2166,6 +2166,8 @@ extern "C" int v20_rad_moe_scatter(const RadArgs* a, RadStream stream) {
 }
 
 extern "C" int v20_rad_moe_scatter_inv(const RadArgs* a, RadStream stream) {
+    /* E-01's optional operand 5 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 5 && a->t && a->t[5].data) return V20_NO(RAD_E_UNSUPPORTED);
     const RadTensor* inv = v20_opt(a, 4);
     if (!inv) return V20_NO(RAD_E_INVAL);
     return v20_moe_scatter_body(a, stream, inv);
@@ -2323,6 +2325,8 @@ extern "C" int v20_rad_moe_gather(const RadArgs* a, RadStream stream) {
 }
 
 extern "C" int v20_rad_moe_gather_inv(const RadArgs* a, RadStream stream) {
+    /* E-01's optional operand 6 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 6 && a->t && a->t[6].data) return V20_NO(RAD_E_UNSUPPORTED);
     return v20_moe_gather_body(a, stream, true);
 }
 

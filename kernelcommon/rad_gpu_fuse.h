@@ -350,9 +350,13 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
     }
     case 1: {
         const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        /* [9] mask?: E-01's drop mask, moe_scatter_inv's, so only with the inverse */
+        const bool mask = RAD_FUSE_HAS(present, 9) != 0;
+        if (mask && !inv) return RAD_E_UNSUPPORTED;
         Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
         s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
          .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (mask) return s.wire({ 2, 4, 5, 6, 8, 9 });   /* ... inverse, mask */
         if (inv) return s.wire({ 2, 4, 5, 6, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
         return s.wire({ 2, 4, 5, 6 });              /* expert_ids, sorted_tok, offset, count */
     }
