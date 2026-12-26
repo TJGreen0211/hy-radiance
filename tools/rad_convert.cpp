@@ -41,6 +41,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -183,11 +184,80 @@ struct Logical {
     std::string first_decl;
     /* the report */
     double  err = -1, err_imp = -1;
+    /* --score-calib: the output error's quadratic forms on the held-out Gram, sum over scored rows of
+     * d H d^T and x H x^T (d the decoded row less the source row x); ho_num < 0 when not scored */
+    double  ho_num = -1, ho_den = 0;
 };
 
 /* The `cast` quantiser: it changes a weight's dtype and none of its values. */
 bool is_cast_rule(const CompiledRule* r) {
     return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+}
+
+/* --score-calib: the Gram of a weight's input from DIR, as an engine run with RADIANCE_CALIB_DIR and
+ * calib_st2gram.py leave it (gram.r<rank>.<stem>.bin, RADGRAM2: "RADGRAM2", u32 k, u32 rank, u64
+ * rows, u32 domain, a pad word, then k*k f32 row-major; libquant/lq_hess.cpp), every rank's file
+ * summed, turned back to the weight's own column order when it was recorded rotated (domain = the
+ * Hadamard width): F H F for the unnormalised block Hadamard F, which scales H by domain^2 -- a
+ * factor the relative error cancels. False, and *why, when there is no usable whole file. */
+static bool heldout_gram(const std::string& dir, const std::string& stem, int64_t K,
+                         std::vector<float>* H, std::string* why) {
+    std::vector<double> acc;
+    int files = 0;
+    uint32_t dom = 0;
+    for (int r = 0; r < 16; ++r) {
+        const std::string path = dir + "/gram.r" + std::to_string(r) + "." + stem + ".bin";
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) continue;
+        unsigned char hdr[32];
+        bool ok = std::fread(hdr, 1, 32, f) == 32 && std::memcmp(hdr, "RADGRAM2", 8) == 0;
+        uint32_t k = 0, d = 0;
+        if (ok) {
+            std::memcpy(&k, hdr + 8, 4);
+            std::memcpy(&d, hdr + 24, 4);
+            ok = (int64_t)k == K && (files == 0 || d == dom) && (d == 0 || (K % d == 0 && (d & (d - 1)) == 0));
+        }
+        std::vector<float> row((size_t)K);
+        if (ok && acc.empty()) acc.assign((size_t)(K * K), 0.0);
+        for (int64_t i = 0; ok && i < K; ++i) {
+            ok = std::fread(row.data(), 4, (size_t)K, f) == (size_t)K;
+            for (int64_t j = 0; ok && j < K; ++j) acc[(size_t)(i * K + j)] += row[(size_t)j];
+        }
+        std::fclose(f);
+        if (!ok) { *why = path + " is not a RADGRAM2 file of this width"; return false; }
+        dom = d;
+        ++files;
+    }
+    if (!files) { *why = "no gram.r*." + stem + ".bin"; return false; }
+    H->assign((size_t)(K * K), 0.f);
+    for (size_t i = 0; i < acc.size(); ++i) (*H)[i] = (float)acc[i];
+    if (dom > 1) {
+        /* rows, then columns (H symmetric: the transpose's rows), each n-wide block transformed */
+        std::vector<float> col((size_t)K);
+        for (int64_t i = 0; i < K; ++i)
+            for (int64_t b0 = 0; b0 < K; b0 += dom) fwht_inplace(H->data() + i * K + b0, dom);
+        for (int64_t j = 0; j < K; ++j) {
+            for (int64_t i = 0; i < K; ++i) col[(size_t)i] = (*H)[(size_t)(i * K + j)];
+            for (int64_t b0 = 0; b0 < K; b0 += dom) fwht_inplace(col.data() + b0, dom);
+            for (int64_t i = 0; i < K; ++i) (*H)[(size_t)(i * K + j)] = col[(size_t)i];
+        }
+    }
+    return true;
+}
+
+/* --score-calib's class of a weight: its name less the layer and expert numbers, so every layer's
+ * and expert's down projection pools into `ffn_down_exps`. */
+static std::string score_class(const std::string& name) {
+    std::string out;
+    std::istringstream in(name);
+    std::string part;
+    while (std::getline(in, part, '.')) {
+        if (part == "blk" || part == "weight") continue;
+        if (!part.empty() && std::all_of(part.begin(), part.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+            continue;
+        out += (out.empty() ? "" : ".") + part;
+    }
+    return out;
 }
 
 RadQuantWeight quant_weight(const Logical& L, const float* importance) {
@@ -370,6 +440,11 @@ void usage() {
         "Default: resume\n"
         "                       when the journal is there\n"
         "      --no-resume      ignore a journal and truncate the output, a fresh write\n"
+        "      --score-calib DIR  score each quantised weight's output error on the Grams in DIR\n"
+        "                       (a held-out calibration run's, never the ones it was fitted to):\n"
+        "                       sqrt(sum d H d^T / sum x H x^T) over every 4th row, d the decoded\n"
+        "                       row less the source row x, per weight class and over all. With\n"
+        "                       --defer, a sample of layers scores a recipe in minutes\n"
         "  -v, --verbose\n"
         "  -h, --help\n");
 }
@@ -415,6 +490,7 @@ int main(int argc, char** argv) {
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
     std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
+    std::string score_dir;                 /* --score-calib: held-out Grams to score against */
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -504,6 +580,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--report")    report_n = (int)num("--report", 0, INT32_MAX);
         else if (a == "--no-error")  no_error = true;
+        else if (a == "--score-calib") score_dir = next("--score-calib");
         else if (a == "--reuse") {
             const std::string r = next("--reuse");
             if (reuse_path.empty()) reuse_path = r;
@@ -2137,10 +2214,23 @@ int main(int argc, char** argv) {
         /* Error is measured through the decoder readers use: the core's for plain and affine, the
          * quantiser's hook for its own scheme (core/format/encoding.h). Quantiser decoders need
          * not be reentrant, so those rows are decoded in one call. */
-        bool core_decodes = !no_error;   /* --no-error: io.band returns at once, L.err unset */
+        bool core_decodes = !no_error || !score_dir.empty();   /* --no-error: io.band returns at once, L.err unset (--score-calib still decodes) */
         const bool own_scheme = !rad_enc_is(&L.enc, "plain") && !rad_enc_is(&L.enc, "affine");
         std::vector<float> dec;
         double num = 0, den = 0, num_i = 0, den_i = 0;
+        /* --score-calib: this weight's held-out Gram (the weight's own stem, as a recipe's calib=
+         * names it), and every 4th row's quadratic forms on it */
+        std::vector<float> hg;
+        double ho_num = 0, ho_den = 0;
+        if (!score_dir.empty()) {
+            std::string stem = name, why;
+            if (stem.size() > 7 && stem.compare(stem.size() - 7, 7, ".weight") == 0)
+                stem.resize(stem.size() - 7);
+            if (!heldout_gram(score_dir, stem, C, &hg, &why)) {
+                hg.clear();
+                if (verbose) RAD_DEBUG("--score-calib: '%s' not scored: %s", name.c_str(), why.c_str());
+            }
+        }
         QuantIo io;
         io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
             return rows_f32(L.src, r0, n, out, why);
@@ -2149,7 +2239,7 @@ int main(int argc, char** argv) {
             return w.write_plane(idx, k, off, data, bytes);
         };
         /* The error over exactly these rows. */
-        io.band = [&](int64_t, int64_t n, const float* ref, const void* const* pd) {
+        io.band = [&](int64_t r0, int64_t n, const float* ref, const void* const* pd) {
             if (!core_decodes) return;
             EncodedView v;
             std::string why;
@@ -2179,6 +2269,26 @@ int main(int argc, char** argv) {
                     den_i += wj * x * x;
                 }
             }
+            if (hg.empty()) return;
+            /* the source row's global index decides the sample, so bands do not move it */
+            double hn = 0, hd = 0;
+#pragma omp parallel for reduction(+ : hn, hd) schedule(static)
+            for (int64_t r = 0; r < n; ++r) {
+                if ((r0 + r) % 4) continue;
+                const float* x = ref + r * C;
+                const float* q = dec.data() + r * C;
+                std::vector<float> dr((size_t)C);
+                for (int64_t k = 0; k < C; ++k) dr[(size_t)k] = q[k] - x[k];
+                for (int64_t j = 0; j < C; ++j) {
+                    const float* hj = hg.data() + j * C;
+                    float yd = 0, yx = 0;
+                    for (int64_t k = 0; k < C; ++k) { yd += hj[k] * dr[(size_t)k]; yx += hj[k] * x[k]; }
+                    hn += (double)dr[(size_t)j] * yd;
+                    hd += (double)x[j] * yx;
+                }
+            }
+            ho_num += hn;
+            ho_den += hd;
         };
         {
             std::string why;
@@ -2191,6 +2301,10 @@ int main(int argc, char** argv) {
         }
         if (core_decodes && den > 0) L.err = std::sqrt(num / den);
         if (core_decodes && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
+        if (core_decodes && !hg.empty() && ho_den > 0) {
+            L.ho_num = ho_num;
+            L.ho_den = ho_den;
+        }
         written += j.bytes;
         if (verbose)
             RAD_DEBUG("  %-52s %-30s %10s %s rel %.3e", name.c_str(), enc_name(L.enc).c_str(),
@@ -2431,6 +2545,31 @@ int main(int argc, char** argv) {
                 RAD_INFO("    %.3e  %-52s %s", L->err, L->src.name.c_str(),
                          enc_name(L->enc).c_str());
         }
+    }
+    if (!score_dir.empty()) {
+        /* per class and over all: sqrt of the summed forms, so a class's figure weighs each of its
+         * weights by its output energy on the held-out text */
+        std::map<std::string, std::array<double, 3>> cls;
+        double an = 0, ad = 0;
+        int64_t scored = 0, unscored = 0;
+        for (const Logical* L : plan) {
+            if (!L->rule) continue;
+            if (L->ho_num < 0) { ++unscored; continue; }
+            auto& c = cls[score_class(L->src.name)];
+            c[0] += L->ho_num;
+            c[1] += L->ho_den;
+            c[2] += 1;
+            an += L->ho_num;
+            ad += L->ho_den;
+            ++scored;
+        }
+        RAD_INFO("held-out output error on %s, sqrt(sum dHd / sum xHx), every 4th row: %lld weight(s) "
+                 "scored, %lld quantised without a held-out Gram (-v names them)", score_dir.c_str(),
+                 (long long)scored, (long long)unscored);
+        for (const auto& [k, c] : cls)
+            RAD_INFO("  %-32s %7lld weight(s)  %.4e", k.c_str(), (long long)c[2],
+                     c[1] > 0 ? std::sqrt(c[0] / c[1]) : 0.0);
+        if (ad > 0) RAD_INFO("  %-32s %7lld weight(s)  %.4e", "all", (long long)scored, std::sqrt(an / ad));
     }
     return 0;
 }
