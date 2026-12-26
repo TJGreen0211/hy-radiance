@@ -115,7 +115,8 @@ if(RAD_HIP_FOUND)
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/helper.hip)
   target_sources(rad_core PRIVATE ${RAD_CORE_HIP_SRCS})
   set_source_files_properties(${RAD_CORE_HIP_SRCS} PROPERTIES
     LANGUAGE HIP

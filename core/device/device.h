@@ -206,6 +206,38 @@ extern "C" int64_t rad_xp_behind(int device);
  * submitted, where the card has no prefetch queue or a tape records; the caller then orders the
  * lists another way. */
 extern "C" int     rad_xp_after(int device, RadEvent ev);
+/* A queue-level wait on a 64-bit word (no kernel spins): the stream stops at this point until
+ * `*addr & mask` compares to `value` as `cond` says (RAD_WAIT_EQ or RAD_WAIT_GE, signed), then
+ * acquires at system scope, or at agent scope with RAD_WAIT_AGENT. The system-scope acquire
+ * invalidates the card's L2, and it is needed even for "uncached" VRAM: the card holds its own
+ * uncached VRAM in L2, so a reader that follows an agent-scope wait with plain loads can read a
+ * previous handshake's lines (measured: E-01a, v4). With RAD_WAIT_AGENT every reader of the
+ * published memory must load it at system scope. The AQL backend serves only RAD_WAIT_EQ against 0 with a full mask (a
+ * barrier-AND packet on the word; the barrier-value packet that compares against anything else is
+ * an AQL extension its queues do not take) and refuses the rest with RAD_E_UNSUPPORTED.
+ *
+ * The packet processor polls the word, so it must be memory that the processor reads coherently:
+ * pinned host memory, or uncached VRAM (rad_dev_alloc_uncached) of any card. A fine-grained VRAM
+ * word that another card writes never releases the wait (measured on gfx1201 and gfx1100,
+ * notes/backlog/measurements/E-01a.md). Writes the waiter reads after the wait must land in the same
+ * memory as the word: writes from one stream into two different memories are not ordered with each
+ * other.
+ *
+ * Card-to-card handshakes are built on it (core/runtime/helper.h): a writer stores 0, the waiter's
+ * queue waits for 0 and re-arms the word on its own queue, and neither depends on which thread
+ * issued first (an event wait does). A tape capture records it and a play issues it again, as it
+ * does an event wait. RAD_E_UNSUPPORTED on a backend without it. */
+enum { RAD_WAIT_EQ = 0, RAD_WAIT_GE = 1,
+       /* or'd into `cond`: acquire at agent scope only (no L2 invalidate), for a waiter whose
+        * readers load what the wait publishes with system-scope loads */
+       RAD_WAIT_AGENT = 0x100,
+       /* or'd into `cond`: when the wait passes, the packet processor decrements the word (it is
+        * also the packet's completion signal), so a word that read 0 reads -1: re-armed in queue
+        * order, before anything behind the wait, with no dispatch. The word's 16 bytes after it
+        * must be zero (they are the signal's event fields). */
+       RAD_WAIT_CONSUME = 0x200 };
+extern "C" int     rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask,
+                                         int cond);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -483,6 +515,8 @@ struct DeviceBackend {
     int     (*cp_queues)(int device);
     /* ---- see dev_vmem_trim_bytes. Null on a backend that keeps no spares. */
     int64_t (*vmem_trim_bytes)(int device, int64_t want);
+    /* ---- see rad_stream_wait_value. Null on a backend without queue-level value waits. */
+    int     (*wait_value)(RadStream s, const void* addr, uint64_t value, uint64_t mask, int cond);
 };
 
 

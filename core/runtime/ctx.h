@@ -39,6 +39,7 @@ struct RadCtx { };
 namespace rad {
 
 struct IKVManager;
+class HelperLink;
 
 class Registry;
 struct XpState;
@@ -390,6 +391,40 @@ public:
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
+    /* ---------------------------------------------------- the expert-helper link (helper.h)
+     * Attached at bringup on the rank paired with a helper, before any pass is recorded; null
+     * detaches (before the link closes). The two calls back rad_helper_send / rad_helper_recv. What
+     * they issue is fixed for a pass, so a recorded pass records it like any dispatch and play
+     * replays it; no host step. No-ops where nothing is attached. */
+    void helper_attach(HelperLink* l) { helper_ = l; }
+    /* E-01f's tall link, paired with the same helper: passes over kHelperMaxRows rows. */
+    void helper_attach_tall(HelperLink* l) { helper_tall_ = l; }
+    HelperLink* helper() const { return helper_; }
+    int  helper_send(int layer, const RadHelperPart* parts, int n_parts, int64_t rows, int64_t out_row);
+    int  helper_recv(int layer);
+    /* The helpers' band as this rank's drop masks (rad_helper_mask): [n_layer][words] u32 on this
+     * rank's card, set at bringup on every rank, before any pass is recorded; the engine owns the
+     * memory. A pass the link serves (lane 0, at most kHelperMaxRows rows: helper_send's rule)
+     * drops those experts; any other pass keeps them. */
+    void helper_band(const uint32_t* dev, int n_layer, int words) {
+        hband_ = dev; hband_layers_ = n_layer; hband_words_ = words;
+    }
+    /* E-01f: passes taller than the decode link serves drop the band too. 0 off; 1 every pass on
+     * either lane, which nothing computes (a timing bound, RADIANCE_HELPER_PREFILL=drop); 2 lane 0's
+     * passes of up to `rows` rows, which the tall link serves. Set on every rank alike. */
+    void helper_tall(int mode, int64_t rows = 0) { htall_ = mode; htall_rows_ = rows; }
+    int  helper_tall() const { return htall_; }
+    const void* helper_mask(int layer, int64_t rows) const;
+    /* E-01h: the layers whose band holds units this rank keeps no copy of (MoveUnit::helper_only),
+     * set at bringup on every rank. On such a layer a pass the helper does not serve has nothing
+     * to compute them from, so rad_helper_mask fails its step (helper_mask_or_fail). */
+    void helper_alone(std::vector<uint8_t> layers) { halone_ = std::move(layers); }
+    const void* helper_mask_or_fail(int layer, int64_t rows);
+    const void* helper_partial(int layer, int64_t rows) const;
+    /* Routed-layer issues while a band is set: masked, and kept whole because the pass was taller
+     * than the link serves or on lane 1 (logged at close; a recorded pass counts once). */
+    struct HelperMaskStats { int64_t masked = 0, tall = 0, lane1 = 0, tall_masked = 0; };
+    HelperMaskStats helper_mask_stats() const { return hmask_stats_; }
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -718,6 +753,9 @@ private:
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
+        /* Handshakes the pass made on the decode and the tall helper link: a play makes them
+         * without the host's send, and tells each link before it is submitted (HelperLink::played). */
+        uint64_t hl_sends[2] = {};
     };
     /* The byte ranges each device op of a recorded pass reads and writes, so haz_mark can leave
      * dispatches that depend on nothing still running without the barrier bit. Otherwise the
@@ -817,6 +855,17 @@ public:
     const char* ip_kernel_name(rad_op h) const;
 private:
     [[noreturn]] void fatal_issue(rad_op h, int64_t n, const char* why) const;
+
+    HelperLink* helper_ = nullptr;
+    const uint32_t* hband_ = nullptr;
+    int             hband_layers_ = 0, hband_words_ = 0;
+    mutable HelperMaskStats hmask_stats_;
+    std::vector<uint8_t> halone_;
+    int             htall_ = 0;
+    int64_t         htall_rows_ = 0;
+    HelperLink*     helper_tall_ = nullptr;
+    /* The link a pass of `rows` on this lane hands to, or null. */
+    HelperLink* helper_for(int64_t rows) const;
 
     /* ---- the op oracle (runtime/oracle.cpp), inert unless RADIANCE_OP_ORACLE names an op. Runs
      * the host kernel for the same (op, band) on a host copy of the device kernel's operands and
