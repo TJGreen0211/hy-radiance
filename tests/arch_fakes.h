@@ -753,6 +753,27 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* No helper cards here: both calls are no-ops, as on a rank paired with none. */
+extern "C" int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
+                               int64_t out_row_bytes) {
+    (void)c; (void)layer; (void)parts; (void)n_parts; (void)rows; (void)out_row_bytes;
+    return RAD_OK;
+}
+extern "C" int rad_helper_recv(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+/* A test that sets `fake_helper_mask` gets it back for every layer of a pass of at most
+ * `fake_helper_mask_rows` rows (the link's rule); null otherwise, as with no helper. */
+inline const void* fake_helper_mask = nullptr;
+inline int64_t     fake_helper_mask_rows = 64;
+inline const void* fake_helper_partial = nullptr;
+extern "C" const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows) {
+    (void)c; (void)layer;
+    return rows <= fake_helper_mask_rows ? fake_helper_partial : nullptr;
+}
+extern "C" const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
+    (void)c; (void)layer;
+    return rows <= fake_helper_mask_rows ? fake_helper_mask : nullptr;
+}
+
 /* Off unless a test turns it on; then the posts a step makes are kept, each with the number of
  * issues its pass had made before it, and none is taken (the card serves the layer) unless
  * g_fake_ct_takes. g_fake_ct_merge is what the merge returns. */

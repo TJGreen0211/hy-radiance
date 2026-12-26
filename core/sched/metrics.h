@@ -14,20 +14,6 @@ enum { RAD_SCHED_MAX_KV_GROUPS = 16 };
 struct SchedMetrics : SchedMetricsCommon {
     int64_t step = 0;
 
-    /* --prefix-cache-dir, set by the engine after each flush and page-in. */
-    struct Disk {
-        int64_t written_bytes = 0;      /* payload bytes written, all flushes */
-        int64_t written_hour = 0;       /* of those, in the last hour */
-        int64_t admitted = 0;           /* items written */
-        int64_t rejected = 0;           /* new items not admitted (never reused, short, idle) */
-        int64_t deferred = 0;           /* admitted, over the write budget for now */
-        int64_t entries = 0, snaps = 0; /* what the store holds */
-        int64_t bytes = 0;              /* on disk, every segment */
-        int64_t loaded = 0;             /* entries indexed at startup */
-        int64_t paged_in = 0;           /* entries read back on a hit */
-        int64_t compactions = 0;
-    } disk;
-
     /* Queue state, instantaneous (`running` is inherited from SchedMetricsCommon). */
     int64_t queue_depth = 0;         /* requests waiting, including preempted ones */
     int64_t preempted_waiting = 0;   /* of queue_depth, how many are awaiting recompute */

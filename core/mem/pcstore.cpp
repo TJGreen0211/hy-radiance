@@ -28,7 +28,7 @@ constexpr char kIdxMagic[8] = { 'R', 'A', 'D', 'P', 'C', 'I', 'X', '1' };
 constexpr char kEndMagic[8] = { 'R', 'A', 'D', 'P', 'C', 'E', 'N', 'D' };
 constexpr uint32_t kVersion = 3;   /* 2: LRFU scores in the index; 3: the keep mark */
 constexpr int64_t kSegHeader = 64;
-constexpr int64_t kMiB = (int64_t)1 << 20;
+/* kMiB: rad_internal.h */
 
 inline uint64_t mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
