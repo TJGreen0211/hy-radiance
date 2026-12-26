@@ -1046,6 +1046,10 @@ struct Request {
     /* The client's conversation id (OpenRouter's `session_id`), "" when absent. A label for the
      * prefix cache's session on /sessions and the dashboard; it does not affect serving. */
     std::string          session_label;
+    /* The client asked for this conversation to be kept (X-Radiance-Cache: retain): its prefix
+     * cache entries go to --prefix-cache-dir and live --prefix-cache-retain-ttl
+     * (PrefixCache::insert's `keep`). */
+    bool                 cache_retain = false;
 
     /* Disaggregated prefill (docs/DISAGG.md): a prompt computed by one engine and generated from
      * by another engine of the same model, the KV crossing in a parcel (core/mem/parcel.h).
@@ -1383,6 +1387,28 @@ struct Config {
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
     std::string prefix_cache_save;
+    /* The same for a kept conversation (a request with X-Radiance-Cache: retain), which is also
+     * always written to --prefix-cache-dir and outranks everything else there. 0 (default): as
+     * --prefix-cache-ttl. Never shorter than it; needs --prefix-cache-dir. */
+    int64_t prefix_cache_retain_ttl = 0;
+    /* --prefix-cache-dir: keep the cache across restarts (core/mem/pcstore.h). Written on a clean
+     * stop and, every --prefix-cache-flush-s seconds the server is idle with something new, read
+     * back lazily at the next start. Empty is off. Needs the host tier (--prefix-cache-mib), and
+     * is the alternative to --prefix-cache-save (one or the other). */
+    std::string prefix_cache_dir;
+    /* The store's size in MiB; 0 is the host tier plus the snapshot store. */
+    int64_t prefix_cache_dir_mib = 0;
+    /* Seconds between idle flushes; 0 writes only at a clean stop. */
+    int64_t prefix_cache_flush_s = 600;
+    /* What the store may write in an hour of idle flushes, MiB (a token bucket holding one hour);
+     * 0 unbounded. The write at a clean stop is not held to it, but counts against it. */
+    int64_t prefix_cache_dir_write_mib_per_hour = 4096;
+    /* The LRFU half-life entries and snapshots are scored with, seconds. */
+    int64_t prefix_cache_lrfu_half_life_s = 6 * 3600;
+    /* Admission (core/mem/pcstore.h PcPolicy): a new item goes to disk when reused, on a
+     * conversation of at least this many tokens, or at a clean stop when used within active_s. */
+    int64_t prefix_cache_dir_long_tokens = 32768;
+    int64_t prefix_cache_dir_active_s = 3600;
 
     /* Disaggregated prefill (docs/DISAGG.md): two engines of one model on disjoint cards, one
      * computing prompts and one generating, the computed prefix crossing in pinned host memory.

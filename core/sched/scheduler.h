@@ -736,6 +736,8 @@ public:
     int64_t interleave_steps() const;
     int64_t interleave_steps_for(double chunk_s) const;
     void    note_step_cost(bool chunk, double seconds);
+    /* --prefix-cache-dir: the engine reports the store's counters after each flush and page-in. */
+    void set_disk_metrics(const SchedMetrics::Disk& d) { m_.disk = d; }
 
 private:
     Program*      prog_ = nullptr;

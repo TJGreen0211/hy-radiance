@@ -540,15 +540,15 @@ void Server::log_admitted(const OaiRequest& r) const {
                        : r.endpoint == Endpoint::Classify ? "classify"
                                                           : "completion";
     if (r.endpoint == Endpoint::Chat)
-        RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld%s",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
                  log_sanitize(r.model).c_str(), r.n_messages, r.n_tools, (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 (long long)r.max_tokens, r.cache_retain ? " cache=retain" : "");
     else
-        RAD_INFO("req %s %s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld%s",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
                  log_sanitize(r.model).c_str(), r.prompts.size(), (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 (long long)r.max_tokens, r.cache_retain ? " cache=retain" : "");
     if (!r.last_user.empty())
         RAD_DEBUG("req %s last user: %s", r.id.c_str(), log_sanitize(r.last_user).c_str());
 }
@@ -715,6 +715,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
                 ds41vision::mark(*rq.media, *http);
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
+            rq.cache_retain = r.cache_retain;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
             rq.parcel_in = parcel;
@@ -875,6 +876,7 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     rq.checkpoint_at = at;
     rq.priority = r.priority;
     rq.session_label = r.session_label;
+    rq.cache_retain = r.cache_retain;
     rq.parcel_out = parcel;
     rq.sink = &sink;
     const int64_t t0 = sink.t_start_ns();
@@ -1908,6 +1910,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
 
 HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
     r.peer = req.peer;
+    r.cache_retain = cache_retain_asked(req.header("X-Radiance-Cache"));
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);

@@ -199,6 +199,9 @@ private:
     Counter c_attn_cached_, c_linear_cached_, c_checkpoints_;
     Counter c_prefix_queries_;
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
+    Counter c_disk_written_, c_disk_admitted_, c_disk_rejected_, c_disk_deferred_, c_disk_paged_in_;
+    Counter c_disk_compactions_;
+    Gauge   g_disk_hour_, g_disk_entries_, g_disk_snaps_, g_disk_bytes_, g_disk_loaded_;
     Counter c_prefix_expired_, c_prefix_ckpt_expired_;
     Counter c_prefix_released_, c_prefix_ckpt_released_;
     Counter c_prefix_ckpt_dead_;

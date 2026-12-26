@@ -2041,6 +2041,7 @@ int Engine::step_loop() {
                 continue;
             }
             expire_tick(rad_mono_ns());
+            pcache_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
             xflex_tick(/*busy=*/false, tp_cards);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
@@ -2509,6 +2510,7 @@ int Engine::step_loop() {
         const uint64_t now = rad_mono_ns();
         arena_tick(now);
         expire_tick(now);
+        pcache_busy_tick(now);
         drain_completed();
         sched_.publish(/*idle=*/false);
 
@@ -4012,7 +4014,7 @@ void Engine::expire_tick(uint64_t now_ns) {
     const auto lk = sched_.hold();
     bool stopped = false;
     (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
-                    cfg_.prefix_cache_ttl_stop, &stopped);
+                    cfg_.prefix_cache_ttl_stop, &stopped, (uint64_t)keep_ttl_s() * 1000000000ull);
     prefix_ttl_stop_pending_.store(stopped, std::memory_order_release);
 }
 
@@ -4403,6 +4405,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (req.parcel_in) handoff_import(req);
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
+            /* --prefix-cache-dir: what the chain holds only on disk is read into host memory
+             * first, so the restore below promotes it like any host entry. */
+            pcache_page_in(req);
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
              * list cannot hold would otherwise come back only as far as it reaches. One block
              * table serves every rank, so what rank 0's cache gives up is room on every rank. */
@@ -4564,6 +4569,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     /* Before the step loop, so no request is admitted against a half-loaded cache. */
     const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
     if (serving) prefix_file_load();
+    ranks_[0]->prefix.set_lrfu_half_life((double)cfg_.prefix_cache_lrfu_half_life_s);
+    if (serving) RAD_TRY(pcache_open());
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
@@ -4627,8 +4634,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const int ls = loop_status_.load(std::memory_order_acquire);
     /* Only a clean stop: after an error the device or the cache may be in any state.
      * Drain all compute/copy streams, export pump, and P2P snapshots before touching host arenas. */
-    if (serving && ls >= 0 && s >= 0 && drain_streams() >= 0)
+    if (serving && ls >= 0 && s >= 0 && drain_streams() >= 0) {
         prefix_file_save();
+        /* --prefix-cache-dir: the cache goes to disk now that nothing runs. */
+        pcache_flush(/*final=*/true);
+    }
     return ls < 0 ? ls : s;
 }
 

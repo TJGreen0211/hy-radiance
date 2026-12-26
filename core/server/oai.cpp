@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -517,6 +518,17 @@ bool read_model(const json& b, const OaiLimits& lim, OaiRequest* out, ApiError* 
 }
 
 }  /* namespace */
+
+bool cache_retain_asked(const std::string& v) {
+    size_t a = 0, b = v.size();
+    while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
+    while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
+    static const char kWord[] = "retain";
+    if (b - a != sizeof kWord - 1) return false;
+    for (size_t i = 0; i < sizeof kWord - 1; ++i)
+        if (std::tolower((unsigned char)v[a + i]) != kWord[i]) return false;
+    return true;
+}
 
 KeyPolicy request_key_policy() {
     KeyPolicy p;

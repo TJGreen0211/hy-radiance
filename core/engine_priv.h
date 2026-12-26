@@ -188,4 +188,13 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
                                          const Config& cfg, GenSampling* stated = nullptr,
                                          std::string* source = nullptr);
 
+/* --prefix-cache-dir (Engine::pcache_page_in, engine_pcache.cpp): reads from disk what a request's
+ * chain reaches, keyed by the request's media keys (media_keys: adapter, control vector, media)
+ * under `salt`, so the page-in finds the entries the scheduler's lookup and restore look for. */
+struct PcPageIn;
+class PrefixStore;
+class HostArena;
+int pcache_page_in_request(PrefixCache& pc, IdleTiers& t, HostArena* ck, PrefixStore& st,
+                           const Request& req, uint64_t salt, PcPageIn* out);
+
 }  /* namespace rad */

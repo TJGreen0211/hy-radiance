@@ -152,6 +152,13 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `prefix-cache-ttl` | `3600` | Seconds a cached conversation no request uses is kept, in VRAM or host memory (`0` keeps it until the memory is wanted) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `prefix-cache-ttl-stop` | off | With `prefix-cache-save`: unload an idle model gracefully at `prefix-cache-ttl` (drain, then save the cache) instead of expiring its cached conversations; the next request loads it again. A one-model process exits after the unload; a pinned or held model is not unloaded |
+| `prefix-cache-dir` | off | Keep the cache across restarts in this directory: written at a clean stop and every `prefix-cache-flush-s` the server is idle, read back lazily at the next start. Holds conversation content unencrypted. Needs `prefix-cache-mib`; not with `prefix-cache-save` |
+| `prefix-cache-dir-mib` | `0` | Most the directory holds, MiB; `0`: the host tier plus the checkpoint store |
+| `prefix-cache-flush-s` | `600` | Idle flush interval; `0` writes only at a stop |
+| `prefix-cache-dir-write-mib-per-hour` | `4096` | What idle flushes may write in an hour (`0` unbounded) |
+| `prefix-cache-lrfu-half-life-s` | `21600` | Half-life of the LRFU score that orders and admits the directory |
+| `prefix-cache-dir-long-tokens` / `prefix-cache-dir-active-s` | `32768` / `3600` | Admission: a conversation this long goes to disk without a reuse; at a stop, also what was used in the last S seconds |
+| `prefix-cache-retain-ttl` | `0` | Seconds a kept conversation lives unused (`0`: as `prefix-cache-ttl`; never shorter). A request with `X-Radiance-Cache: retain` (any case) marks its conversation kept: it gets a host copy first, is always written to `prefix-cache-dir` and comes first under its cap, a busy server still writes kept items every `prefix-cache-flush-s`, and past `prefix-cache-ttl` it leaves VRAM, host memory and its snapshot slot for the disk instead of going. Its log line ends with `cache=retain`. Needs `prefix-cache-dir` |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
 | `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
