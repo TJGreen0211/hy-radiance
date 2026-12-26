@@ -1,0 +1,62 @@
+# Hy4-flash (u4 container) on the two R9700s, built from this fork (RadianceHy4Flash).
+# Set up the same way as ~/Documents/llama/radiance/deploy/compose/flashnext.yaml; the server's
+# configuration is hy4flash.radiance.yaml beside this file.
+#
+# It uses the same two cards as radiance-flashnext, so run one at a time:
+#   docker compose -f ~/Documents/llama/radiance/deploy/compose/flashnext.yaml down
+#   docker compose -f hy4flash.yaml up -d
+#   docker compose -f hy4flash.yaml logs -f
+#
+# Settings come from .env beside this file.
+name: radiance-hy4flash
+configs:
+  radiance:
+    file: ./hy4flash.radiance.yaml
+
+services:
+  radiance:
+    image: ${RADIANCE_IMAGE:?set RADIANCE_IMAGE in .env}
+    container_name: radiance-hy4flash
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    user: "${RADIANCE_UID:-1000}:${RADIANCE_GID:-1000}"
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - "${RENDER_GID:?set RENDER_GID in .env}"
+      - "${VIDEO_GID:?set VIDEO_GID in .env}"
+    # Docker's default seccomp profile refuses io_uring and the NUMA binding calls ROCm makes.
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock: -1
+    volumes:
+      - ${RADIANCE_MODELS:?set RADIANCE_MODELS in .env}:/models:ro
+      - ${RADIANCE_CHAT_TEMPLATES:-../chat-templates}:/chat-templates:ro
+      - ${RADIANCE_PCACHE:?set RADIANCE_PCACHE in .env}:/var/lib/radiance/pcache
+    configs:
+      - source: radiance
+        target: /etc/radiance/radiance.yaml
+    command: --config /etc/radiance/radiance.yaml
+    # E-01h: the ranks keep host copies of the helper's 3,000 hottest band experts only (11 GiB of RAM
+    # back, light-load decode level); 0 drops all (20 GiB, 4-8 streams 10-20 % slower), all keeps all.
+    environment:
+      RADIANCE_HELPER_HOST_KEEP: "3000"
+      # ASPM L1 is off on the XTX link at boot (deploy/udev/99-radiance-xtx-aspm.rules), so the link
+      # keep-alive, a kernel resident on the XTX (100 % busy, ~100 W idle), is not needed.
+      RADIANCE_HELPER_KEEPALIVE: "0"
+    # A clean stop drains requests, then writes the prefix cache to RADIANCE_PCACHE: a kill loses that write.
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD", "busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
+    logging:
+      driver: json-file
+      options:
+        max-size: 100m
+        max-file: "5"

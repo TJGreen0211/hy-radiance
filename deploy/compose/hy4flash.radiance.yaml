@@ -1,0 +1,68 @@
+# radiance configuration for hy4flash.yaml, mirroring
+# ~/Documents/llama/radiance/deploy/compose/flashnext.radiance.yaml.
+# No API key, as flashnext: clients reach it unauthenticated on port 5001.
+#
+# Differences from flashnext, and why:
+#   kv-cache-dtype      left at bf16: the hyv4flash plugin refuses i8 (its latent and indexer caches are bf16)
+#   host-pool-mib       53248, not 24576: the u4 model is 140 GiB against flashnext's 113 GiB
+#   prefix-cache-mib    8192, not 4096: at 4096 the host cache tier holds only 294K Hy4 tokens
+#   tp-wire             not set (exact bf16 all-reduce, as the Hy4 README runs it); wht6 is lossy here
+#   max-model-len, kernels, checkpoint-*, prefix-resume, busy-prefill-chunk,
+#   num-speculative-tokens 5 + draft-*: the fork README's Hy4-flash TP2 recipe
+server:
+  host: "::"
+  port: 5001
+  kernels: libr4d,libavx,spechub      # spechub carries the DFly2 coupling / traversal ops
+memory:
+  gpu-headroom-mib: 96
+scheduler:
+  load-timeout: 600s
+  # A device that advances nothing this long ends the process; restart: unless-stopped brings it back.
+  stuck-exit: 60s
+models:
+  tj-gpt-flash:
+    model: /models/hy41-flash-iqr-v4-u4d5.rad   # Hy4.1-flash, own IQR quant: u4 with 5-bit expert down (D-21)
+    aliases: [default, hy4]
+    tp: 2
+    max-num-seqs: 8
+    max-model-len: 524288            # 512K: more VRAM for experts (fewer copied over PCIe each prefill step)
+    placement: expert_tiered
+    host-pool-mib: 48640              # in all, split across the two ranks. E-01h: 53248 less the 3,593 band
+                                      # experts with no copy on the ranks (RADIANCE_HELPER_HOST_KEEP=3000 in hy4flash.yaml),
+                                      # then +5632 so the experts' VRAM floor drops and the KV cache holds ~1.1M tokens.
+                                      # Needs ttm.pages_limit above it (boot param)
+                                      # Hy4.1 u4d5 (option 1): RADIANCE_HELPER_HOST_KEEP 3000 -> 1300 frees the host room
+                                      # the 5-bit expert down needs, so pinned RAM stays as with Hy4 and the VRAM KV
+                                      # cache stays >= Hy4's 1,114,120 tokens a card. Set from the startup plan at the switch
+    ngram-placement: disk
+    prefix-cache-mib: 8192            # ~588K tokens. 16384 matched the 1.1M-token VRAM cache but pushed the host into
+                                      # swap; the disk store, written in full (below), restores what the host drops
+                                      # Pinned: needs ttm.pages_limit 18874368 (72 GiB), set at boot
+    prefix-cache-dir: /var/lib/radiance/pcache   # the cache survives restarts: written at a clean stop and
+                                      # when idle (every 600 s), read back on a hit. A rebuild or a
+                                      # changed option starts it empty (its key covers both)
+    prefix-cache-dir-mib: 131072      # 128 GiB on disk: 3 days of kept app chats plus agent context
+    prefix-cache-retain-ttl: 259200   # requests with X-Radiance-Cache: retain (the app, set by nginx) are kept
+                                      # 3 days, always written to disk; agents keep prefix-cache-ttl (1 h)
+    prefix-cache-dir-write-mib-per-hour: 0   # unbounded: at 4096 the idle flushes left long conversations' ends unwritten
+    max-num-batched-tokens: 4096      # bigger prefill steps: the pooled-expert copy is shared by more tokens
+    checkpoint-interval: 4032         # a quantum under the batch: one step an interval (README rule, 1984 at 2048)
+    vision-tower-placement: ram       # vision on (the README recipe turns it off); the ~0.8 GiB tower
+                                      # is pinned in host memory a rank and read once an image, so its
+                                      # VRAM stays with the experts. mm-max-patches left at auto (16384)
+    prefix-resume: nearest
+    busy-prefill-chunk: auto
+    expert-helpers: ["0000:13:00.0"]   # E-01: the RX 7900 XTX computes a band of routed experts (decode and prefill)
+    checkpoint-slots: 128             # for many concurrent agentic sessions (default 64)
+    reasoning-effort-map: {low: high, medium: high, xhigh: high}   # Hy4.1's template takes only no_think and high (no max)
+                                      # Qwen Flash-Next's levels (low/medium/xhigh) onto Hy4's (high/max):
+                                      # Hy4 has no brief level, so low and medium keep full thinking, and
+                                      # xhigh, Qwen's top, is Hy4's top. none/minimal already mean no_think
+    num-speculative-tokens: 7         # DFly2.1 drafts at most 7 tokens (DFly2: 5)
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
