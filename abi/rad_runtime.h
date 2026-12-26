@@ -1182,6 +1182,35 @@ typedef struct RadCpuTail {
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
+/* Expert helpers (notes/backlog/design/E-01.md): a card that is not a rank computes some of a routed
+ * layer's experts. At the layer's quantised router input the block hands the core what the helper
+ * reads, as packed step-tall rows [r0, r0 + rows) of each part (the int8 latent codes, their
+ * scales, the top-k ids and weights); just before the routed gather it asks for the helper's
+ * partial, rows x `out_row_bytes`. Both are no-ops returning RAD_OK on a rank paired with no
+ * helper, for a pass the link does not serve, and in a core without helpers. In this version the
+ * helper's op is a stand-in whose partial the block does not read (E-01a), so output is unchanged.
+ * Additive export. */
+typedef struct RadHelperPart {
+    rad_buf buf;
+    int64_t r0;          /* the first row, in the buffer's rows */
+    int64_t row_bytes;   /* a row's bytes: the buffer's row pitch, a multiple of 4 */
+} RadHelperPart;
+int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
+                    int64_t out_row_bytes);
+int rad_helper_recv(RadCtx* c, int layer);
+/* The experts a helper owns at `layer`, as the routed sort's drop mask (moe_scatter_inv's `mask`: a
+ * bit per local expert, u32 words, ceil(n_expert / 32) of them) for a pass of `rows` rows, or null
+ * when this pass keeps every expert. Non-null exactly on the passes the link serves, on every rank
+ * (a rank paired with no helper drops the same experts, D4), so a block that gets a mask must
+ * drop those experts' slots; one that cannot must fail the step rather than compute them too.
+ * The words are on this rank's card and fixed while the engine runs. Additive export. */
+const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows);
+/* The helper's partial for `layer` on a pass of `rows` rows: bf16 [rows, out_row_bytes / 2], the
+ * sum over the experts it computed for this rank's tokens, valid on this rank's queue after
+ * rad_helper_recv; null on a rank paired with no helper, on a pass the link does not serve, and
+ * while the helper runs the stand-in. Another card writes it: a kernel reads it at system scope.
+ * Additive export. */
+const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows);
 
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */

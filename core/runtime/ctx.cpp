@@ -3,6 +3,7 @@
  */
 #include <vector>
 #include "ctx.h"
+#include "helper.h"
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
 #include "xp_state.h"
@@ -1383,6 +1384,10 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 }
 
 int Ctx::play_pass(PassTape& t) {
+    /* The helper links queue their handshakes only once asked (HelperLink::played): before the
+     * submission, so the helper's queue is ahead of the card. */
+    if (t.hl_sends[0] && helper_) helper_->played(t.hl_sends[0]);
+    if (t.hl_sends[1] && helper_tall_) helper_tall_->played(t.hl_sends[1]);
     const int l0 = lane_;
     int play_a = -1, play_b = -1;
     auto flush_play = [&]() -> int {

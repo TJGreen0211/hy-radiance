@@ -1708,6 +1708,21 @@ int rad_expert_prefetch_mark(RadCtx* c) {
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
 }
+int rad_helper_send(RadCtx* c, int layer, const RadHelperPart* parts, int n_parts, int64_t rows,
+                    int64_t out_row_bytes) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_send(layer, parts, n_parts, rows, out_row_bytes)
+             : RAD_E_INVAL;
+}
+int rad_helper_recv(RadCtx* c, int layer) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_recv(layer) : RAD_E_INVAL;
+}
+const void* rad_helper_partial(RadCtx* c, int layer, int64_t rows) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_partial(layer, rows) : nullptr;
+}
+const void* rad_helper_mask(RadCtx* c, int layer, int64_t rows) {
+    return c ? static_cast<rad::Ctx*>(c)->helper_mask_or_fail(layer, rows) : nullptr;
+}
+
 int rad_cpu_tail_on(RadCtx* c) {
     return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
 }

@@ -808,6 +808,19 @@ inline hsa_queue_t* queue_of(uint32_t id) {
     return g_queue_id_at[slot].load(std::memory_order_acquire) == id ? q : nullptr;
 }
 
+/* The words rad_stream_wait_value has waited on, as the signal handles its barriers name, so the
+ * stall dump does not read them as signals. Few (one a handshake direction), never removed. */
+std::mutex g_value_words_mu;
+std::vector<uint64_t> g_value_words;
+bool is_value_word(uint64_t h) {
+    std::lock_guard<std::mutex> lk(g_value_words_mu);
+    return std::find(g_value_words.begin(), g_value_words.end(), h) != g_value_words.end();
+}
+void note_value_word(uint64_t h) {
+    std::lock_guard<std::mutex> lk(g_value_words_mu);
+    if (std::find(g_value_words.begin(), g_value_words.end(), h) == g_value_words.end()) g_value_words.push_back(h);
+}
+
 inline Stream* ours(const void* s) {
     if ((uintptr_t)s < 4096) return nullptr;
     const Stream* p = static_cast<const Stream*>(s);
@@ -955,9 +968,16 @@ void dump_queues(const char* where) {
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
                 what = "barrier-and";
-                for (int i = 0; i < 5; ++i)
-                    if (b->dep_signal[i].handle)
+                for (int i = 0; i < 5; ++i) {
+                    if (!b->dep_signal[i].handle) continue;
+                    /* A rad_stream_wait_value word is no signal, and may be VRAM the host does
+                     * not map: named, not read. */
+                    if (is_value_word(b->dep_signal[i].handle))
+                        what += fmt(" waits for word %#" PRIx64 " == 0",
+                                    (uint64_t)b->dep_signal[i].handle + offsetof(amd_signal_t, value));
+                    else
                         what += fmt(" dep[%d]=%" PRId64, i, (int64_t)hsa_signal_load_relaxed(b->dep_signal[i]));
+                }
                 if (b->completion_signal.handle)
                     what += fmt(" done=%" PRId64, (int64_t)hsa_signal_load_relaxed(b->completion_signal));
             } else {
@@ -1398,11 +1418,12 @@ inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
  * 60-byte copy into the queue and a header store.
  *
  * Recorded: what this thread submits while a capture is open -- dispatches (kernels and the
- * backend's own copies and fills) and event records and waits. Events are kept by event and
+ * backend's own copies and fills), event records and waits, and value waits
+ * (rad_stream_wait_value, replayed as issued: the word is fixed). Events are kept by event and
  * replayed through the ordinary calls, because each record takes a fresh signal (see "events").
  * A pageable copy stages through the host and waits, which a tape cannot reproduce, so it makes
  * the tape unusable. Other threads' submissions are not recorded. */
-enum : uint8_t { kTapeDispatch = 0, kTapeRecord = 1, kTapeWait = 2 };
+enum : uint8_t { kTapeDispatch = 0, kTapeRecord = 1, kTapeWait = 2, kTapeValueWait = 3 };
 
 struct TapeRec {
     uint8_t  kind = kTapeDispatch;
@@ -1410,7 +1431,7 @@ struct TapeRec {
     uint32_t karg_off = 0;              /* a dispatch's argument block, in the tape's */
     uint32_t karg_len = 0;
     Stream*  s = nullptr;
-    void*    ev = nullptr;              /* a record's or a wait's event */
+    void*    ev = nullptr;              /* a record's or a wait's event; a value wait's word */
     hsa_kernel_dispatch_packet_t pkt{}; /* a dispatch's packet, all but the header word */
     /* Play without the barrier bit, so the packet processor may launch it while earlier packets
      * on the queue still run. Set only where the dispatch touches nothing those packets write
@@ -1636,6 +1657,45 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
     return RAD_OK;
+}
+
+/* rad_stream_wait_value: a barrier-AND packet whose dependency is the word. The packet names a
+ * signal, and the packet processor polls only the signal's value field until it reads 0, so the
+ * handle is the word's address less that field's offset: any 8-byte-aligned word serves, with no
+ * signal object behind it (the gates' value addresses use the same layout). Only "equals 0": the
+ * AMD barrier-value packet, which compares against any value, is an AQL extension this backend's
+ * queues do not take on gfx1100 or gfx1201 (the queue faults with an invalid packet format), so
+ * value waits are built from zero waits and resets (core/runtime/helper.h). Ordered like a
+ * barrier; it acquires at system scope, or agent scope with RAD_WAIT_AGENT (device.h). */
+int a_wait_value(RadStream rs, const void* addr, uint64_t value, uint64_t mask, int cond) {
+    Stream* s = ours(rs);
+    if (!s || !addr || ((uintptr_t)addr & 7u)) {
+        device_set_error("rad_stream_wait_value: a foreign stream, or a null or unaligned word");
+        return RAD_E_INVAL;
+    }
+    const bool agent = (cond & RAD_WAIT_AGENT) != 0;
+    const bool consume = (cond & RAD_WAIT_CONSUME) != 0;
+    cond &= ~(RAD_WAIT_AGENT | RAD_WAIT_CONSUME);
+    if (cond != RAD_WAIT_EQ || value != 0 || mask != ~0ull) {
+        device_set_error("rad_stream_wait_value: this backend waits only for a whole word to equal 0");
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Recorded like an event wait, and issued now as well; a play issues it again (the word is
+     * the same, so the packet is the same). */
+    if (capturing()) {
+        TapeRec r;
+        r.kind = kTapeValueWait;
+        r.fence = (uint8_t)((agent ? 1 : 0) | (consume ? 2 : 0));   /* replayed the same way */
+        r.s = s;
+        r.ev = const_cast<void*>(addr);
+        t_tape->rec.push_back(r);
+    }
+    hsa_signal_t dep;
+    dep.handle = (uint64_t)(uintptr_t)addr - offsetof(amd_signal_t, value);
+    note_value_word(dep.handle);
+    /* RAD_WAIT_CONSUME: the word is the completion signal too, decremented as the packet completes. */
+    return barrier(s, dep, consume ? dep : hsa_signal_t{0},
+                   agent ? HSA_FENCE_SCOPE_AGENT : HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE);
 }
 
 int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t shm, uint8_t fence) {
@@ -3254,7 +3314,10 @@ int a_tape_play(RadTape rt, int from, int to) {
          * behind packets this run has written but not announced. */
         run.end();
         rc = r.kind == kTapeRecord ? a_event_record(r.ev, (RadStream)r.s)
-                                   : a_event_wait((RadStream)r.s, r.ev);
+             : r.kind == kTapeWait ? a_event_wait((RadStream)r.s, r.ev)
+                                   : a_wait_value((RadStream)r.s, r.ev, 0, ~0ull,
+                                                  RAD_WAIT_EQ | ((r.fence & 1) ? RAD_WAIT_AGENT : 0) |
+                                                      ((r.fence & 2) ? RAD_WAIT_CONSUME : 0));
     }
     run.end();
     stamp.end();
@@ -6250,6 +6313,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.code_runs = a_code_runs;
         g_aql.tape_set_overlap = a_tape_set_overlap;
         g_aql.tape_destroy = a_tape_destroy;
+        g_aql.wait_value = a_wait_value;
         g_aql.stream_gate = a_stream_gate;
         g_aql.gate_open = a_gate_open;
         g_aql.gate_room = a_gate_room;

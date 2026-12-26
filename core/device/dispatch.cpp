@@ -1236,6 +1236,12 @@ void* rad_dev_map_file(int fd, int64_t foff, int64_t bytes) {
 void rad_dev_free_uncached(void* p) {
     if (const auto f = dev()->free_uncached) f(p);
 }
+int rad_stream_wait_value(RadStream s, const void* addr, uint64_t value, uint64_t mask, int cond) {
+    if (const auto f = dev()->wait_value) return f(s, addr, value, mask, cond);
+    rad::device_set_error("rad_stream_wait_value: the %s backend has no queue-level value waits",
+                          dev()->name);
+    return RAD_E_UNSUPPORTED;
+}
 int rad_stream_gate(RadStream s, void** gate) {
     if (gate) *gate = nullptr;
     if (const auto f = dev()->stream_gate) return f(s, gate);
