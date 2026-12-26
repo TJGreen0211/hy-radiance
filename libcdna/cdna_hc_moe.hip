@@ -585,6 +585,8 @@ int launch_sig_scatter(const RadArgs* a, const RadTensor& lg, const RadTensor* b
 /* logits bias -> ids weights sorted_tok expert_offset expert_count [gate] [inverse] */
 extern "C" int cdna_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s)
 {
+    /* E-01's optional operand 9 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 9 && a->t && a->t[9].data) return CDNA_NO(RAD_E_UNSUPPORTED);
     if (!a || a->n_t < 7) return CDNA_NO(RAD_E_INVAL);
     for (int i = 0; i < 7; ++i) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
     return launch_sig_scatter(a, a->t[0], &a->t[1], a->t[2], a->t[3], a->t[4], a->t[5], a->t[6],
@@ -595,6 +597,8 @@ extern "C" int cdna_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream 
  * GEMM (cdna_rad_gemm_nt_f32, 16 rows a launch) and then the fused selection + sort. */
 extern "C" int cdna_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s)
 {
+    /* E-01's optional operand 10 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 10 && a->t && a->t[10].data) return CDNA_NO(RAD_E_UNSUPPORTED);
     if (!a || a->n_t < 9) return CDNA_NO(RAD_E_INVAL);
     for (int i : {0, 1, 3, 4, 5, 6, 7, 8}) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
     const RadTensor &x = a->t[0], &lg = a->t[3];

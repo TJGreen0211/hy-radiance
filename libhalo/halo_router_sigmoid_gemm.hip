@@ -1604,6 +1604,8 @@ extern "C" void halo_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst) {
 }
 
 extern "C" int halo_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
+    /* E-01's optional operand 10 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 10 && a->t && a->t[10].data) return HALO_NO(RAD_E_UNSUPPORTED);
     if (!a || a->n_t < 9) return HALO_NO(RAD_E_INVAL);
     const RadTensor* x      = halo_opt(a, 0);
     const RadTensor* w      = halo_opt(a, 1);

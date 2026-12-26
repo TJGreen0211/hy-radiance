@@ -32,6 +32,9 @@ constexpr uint32_t kMaxProtect = 8;
 struct Protect {
     uint32_t n;
     uint16_t e[kMaxProtect];
+    /* The sigmoid router's fused sorts carry the drop mask (`dropped` below) here rather than as
+     * one more argument through every form; null, as protect_of leaves it, is none. */
+    const uint32_t* drop = nullptr;
 };
 
 /* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order.
@@ -183,6 +186,15 @@ __device__ __forceinline__ void scatter_small_place(
     }
 }
 
+/* The drop mask (moe_scatter_inv's and router_sigmoid_topk_scatter's optional `mask` operand): a
+ * bit per local expert, u32 words, bit e % 32 of word e / 32. A set bit drops every slot routed to
+ * that expert, as a slot outside the slice is dropped: no row, no count, -1 in the inverse. An
+ * expert helper card computes those experts instead (notes/backlog/design/E-01.md D3). Null is
+ * none, and every output is then the unmasked sort's. */
+__device__ __forceinline__ bool dropped(const uint32_t* __restrict__ mask, int32_t e) {
+    return mask && ((mask[e >> 5] >> (e & 31)) & 1u);
+}
+
 /* moe_scatter's small form: the slot list from `ids`, then the sort. A template only so a unit that
  * includes this header and does not launch it compiles no kernel. CH = r4dchain is the chained form
  * (r4d_chain.h): one workgroup, waiting before its first read and adding once after the sort. */
@@ -191,14 +203,15 @@ template <bool INV, class CH = R4dUnchained>
 __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
-    int32_t* __restrict__ inv) {
+    int32_t* __restrict__ inv, const uint32_t* __restrict__ mask = nullptr) {
     if (CH::on) r4d_chain_wait();
     __shared__ ScatterLds<kScatWaves> sl;
     const uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) sl.cnt[e] = 0;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = ids[i] - base;
-        sl.e[i] = (e >= 0 && e < (int32_t)n_expert) ? sort_place(e, n_expert, prot) : -1;
+        sl.e[i] = (e >= 0 && e < (int32_t)n_expert && !dropped(mask, e))
+                      ? sort_place(e, n_expert, prot) : -1;
     }
     lds_barrier();
     scatter_small_place<kScatWaves, INV>(sorted, off, cnt, T, n_expert, sl, inv);

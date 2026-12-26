@@ -2195,6 +2195,7 @@ SHAPE_FN(router_sigmoid_gemm_topk_scatter) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, K }).t(D, { ne, K }).f32({ ne }).f32({ M, ne })
         .i32({ M, k }).f32({ M, k }).i32({ M * k }).i32({ nl + 1 }).i32({ nl }).i32({ M * k })
+        .skip()   /* E-01's drop mask: optional, libr4d's alone */
         .finish("router_sigmoid_gemm_topk_scatter", operand, out);
 }
 

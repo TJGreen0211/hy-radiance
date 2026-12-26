@@ -65,6 +65,7 @@ using r4d_moesort::kMaxExpert;
 using r4d_moesort::kMaxProtect;
 using r4d_moesort::Protect;
 using r4d_moesort::sort_place;
+using r4d_moesort::dropped;
 using r4d_moesort::protect_of;
 using r4d_moesort::kScatterSmall;
 using r4d_moesort::ScatterLds;
@@ -342,7 +343,7 @@ constexpr uint32_t kScatterTile    = 512;
 
 __global__ __launch_bounds__(kScatterTileThr) void scatter_hist_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ bcnt, uint32_t T, uint32_t n_tile,
-    uint32_t n_expert, int32_t base, Protect prot) {
+    uint32_t n_expert, int32_t base, Protect prot, const uint32_t* __restrict__ mask) {
     const uint32_t b = blockIdx.x;
     if (b >= n_tile) return;
     extern __shared__ int32_t s_h[];
@@ -353,11 +354,13 @@ __global__ __launch_bounds__(kScatterTileThr) void scatter_hist_kernel(
     const uint32_t i1 = i0 + kScatterTileThr;
     if (i0 < T) {
         const int32_t e = ids[i0] - base;
-        if (e >= 0 && e < (int32_t)n_expert) atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
+        if (e >= 0 && e < (int32_t)n_expert && !dropped(mask, e))
+            atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
     }
     if (i1 < T) {
         const int32_t e = ids[i1] - base;
-        if (e >= 0 && e < (int32_t)n_expert) atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
+        if (e >= 0 && e < (int32_t)n_expert && !dropped(mask, e))
+            atomicAdd(&s_h[sort_place(e, n_expert, prot)], 1);
     }
     lds_barrier();
     for (uint32_t e = tid; e < n_expert; e += kScatterTileThr)
@@ -426,7 +429,7 @@ __global__ __launch_bounds__(kScatterTileThr) void scatter_place_kernel(
     const int32_t* __restrict__ ids, const int32_t* __restrict__ bcnt,
     const int32_t* __restrict__ off, int32_t* __restrict__ sorted,
     uint32_t T, uint32_t n_tile, uint32_t n_expert, int32_t base, Protect prot,
-    int32_t* __restrict__ inv) {
+    int32_t* __restrict__ inv, const uint32_t* __restrict__ mask) {
     const uint32_t b = blockIdx.x;
     if (b >= n_tile) return;
     constexpr uint32_t kNW = kScatterTileThr / kWave;
@@ -455,8 +458,10 @@ __global__ __launch_bounds__(kScatterTileThr) void scatter_place_kernel(
     const uint32_t i1 = i0 + kScatterTileThr;
     const int32_t  l0 = (i0 < T) ? ids[i0] - base : -1;
     const int32_t  l1 = (i1 < T) ? ids[i1] - base : -1;
-    const int32_t  e0 = (l0 >= 0 && l0 < (int32_t)n_expert) ? sort_place(l0, n_expert, prot) : -1;
-    const int32_t  e1 = (l1 >= 0 && l1 < (int32_t)n_expert) ? sort_place(l1, n_expert, prot) : -1;
+    const int32_t  e0 = (l0 >= 0 && l0 < (int32_t)n_expert && !dropped(mask, l0))
+                            ? sort_place(l0, n_expert, prot) : -1;
+    const int32_t  e1 = (l1 >= 0 && l1 < (int32_t)n_expert && !dropped(mask, l1))
+                            ? sort_place(l1, n_expert, prot) : -1;
     if (i0 >= live && i0 < T) sorted[i0] = -1;
     if (i1 >= live && i1 < T) sorted[i1] = -1;
     if constexpr (INV) {
@@ -3582,7 +3587,10 @@ extern "C" int64_t r4d_rad_moe_scatter_scratch(const RadArgs* a) {
 }
 
 /* moe_scatter, and with `inv` (moe_scatter_inv's fifth operand) the inverse beside it. */
-static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv) {
+/* With `mask` (moe_scatter_inv's optional sixth operand) the experts whose bit is set are dropped
+ * (r4d_moe_sort.h, `dropped`): an expert helper computes them. */
+static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv,
+                            const RadTensor* mask = nullptr) {
     const RadTensor* ids    = r4d_opt(a, 0);
     const RadTensor* sorted = r4d_opt(a, 1);
     const RadTensor* off    = r4d_opt(a, 2);
@@ -3609,6 +3617,10 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
 
     if (inv && (inv->dtype != RAD_I32 || !r4d_contig(inv) || r4d_numel(inv) < T))
         return R4D_NO(RAD_E_SHAPE);
+    if (mask && (!mask->data || (mask->dtype != RAD_I32 && mask->dtype != RAD_U32) ||
+                 !r4d_contig(mask) || r4d_numel(mask) < (n_expert + 31) / 32))
+        return R4D_NO(RAD_E_SHAPE);
+    const uint32_t* mp = mask ? (const uint32_t*)mask->data : nullptr;
 
     const int32_t* idp = (const int32_t*)ids->data;
     int32_t* sp = (int32_t*)sorted->data;
@@ -3623,7 +3635,7 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
         const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
         auto launch = [&](auto k) -> int {
             return R4D_EMIT(s, k, dim3(1), dim3(kScatWaves * kWave), 0, idp, sp,
-                            op, cp, (uint32_t)T, (uint32_t)n_expert, (int32_t)base, prot, ip);
+                            op, cp, (uint32_t)T, (uint32_t)n_expert, (int32_t)base, prot, ip, mp);
         };
         int lrc = RAD_OK;
         if (ip) {
@@ -3647,7 +3659,7 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
     int lrc = R4D_EMIT(s, scatter_hist_kernel, dim3(gx), dim3(kScatterTileThr),
                        (unsigned)(n_expert * sizeof(int32_t)),
                        idp, bcnt, (uint32_t)T, (uint32_t)n_tile, (uint32_t)n_expert,
-                       (int32_t)base, prot);
+                       (int32_t)base, prot, mp);
     if (lrc != RAD_OK) return lrc;
     R4D_MOE_CHK();
     if (n_expert <= 256)
@@ -3662,20 +3674,20 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
         if (ip)
             lrc = R4D_EMIT(s, (scatter_place_kernel<true, 256>), dim3(gx), dim3(kScatterTileThr),
                            0, idp, bcnt, op, sp, (uint32_t)T, (uint32_t)n_tile,
-                           (uint32_t)n_expert, (int32_t)base, prot, ip);
+                           (uint32_t)n_expert, (int32_t)base, prot, ip, mp);
         else
             lrc = R4D_EMIT(s, (scatter_place_kernel<false, 256>), dim3(gx), dim3(kScatterTileThr),
                            0, idp, bcnt, op, sp, (uint32_t)T, (uint32_t)n_tile,
-                           (uint32_t)n_expert, (int32_t)base, prot, ip);
+                           (uint32_t)n_expert, (int32_t)base, prot, ip, mp);
     } else {
         if (ip)
             lrc = R4D_EMIT(s, (scatter_place_kernel<true, kMaxExpert>), dim3(gx),
                            dim3(kScatterTileThr), 0, idp, bcnt, op, sp, (uint32_t)T,
-                           (uint32_t)n_tile, (uint32_t)n_expert, (int32_t)base, prot, ip);
+                           (uint32_t)n_tile, (uint32_t)n_expert, (int32_t)base, prot, ip, mp);
         else
             lrc = R4D_EMIT(s, (scatter_place_kernel<false, kMaxExpert>), dim3(gx),
                            dim3(kScatterTileThr), 0, idp, bcnt, op, sp, (uint32_t)T,
-                           (uint32_t)n_tile, (uint32_t)n_expert, (int32_t)base, prot, ip);
+                           (uint32_t)n_tile, (uint32_t)n_expert, (int32_t)base, prot, ip, mp);
     }
     if (lrc != RAD_OK) return lrc;
     R4D_MOE_CHK();
@@ -3691,7 +3703,7 @@ extern "C" int r4d_rad_moe_scatter(const RadArgs* a, RadStream s) {
 extern "C" int r4d_rad_moe_scatter_inv(const RadArgs* a, RadStream s) {
     const RadTensor* inv = r4d_opt(a, 4);
     if (!inv) return R4D_NO(RAD_E_INVAL);
-    return moe_scatter_body(a, s, inv);
+    return moe_scatter_body(a, s, inv, a->n_t > 5 ? r4d_opt(a, 5) : nullptr);
 }
 
 /* The weight-table operand from the core's tensor. A zero leading stride marks a pointer array
@@ -4706,6 +4718,18 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     long long M = 0;
     const long long y_ld = r4d_rows_pitch(Y, n, &M);
     if (y_ld < 0 || M <= 0) return R4D_NO(RAD_E_STRIDE);
+    /* The addend (moe_gather_inv's seventh operand, E-01): bf16 [M, n], an expert helper's partial,
+     * added to every row's routed sum before it is rounded and stored. Not the wide form. */
+    const RadTensor* ad = given && a->n_t > 6 ? r4d_opt(a, 6) : nullptr;
+    long long ad_ld = 0;
+    if (ad) {
+        if (!ad->data) return R4D_NO(RAD_E_INVAL);
+        if (ad->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+        long long Ma = 0;
+        ad_ld = r4d_rows_pitch(ad, n, &Ma);
+        if (ad_ld < 0 || ad_ld % 8 != 0 || ((uintptr_t)ad->data % 16) != 0) return R4D_NO(RAD_E_STRIDE);
+        if (Ma < M) return R4D_NO(RAD_E_SHAPE);
+    }
     long long Te = 0;
     const long long ye_ld = r4d_rows_pitch(ye, n, &Te);
     if (ye_ld < 0) return R4D_NO(RAD_E_STRIDE);
@@ -4753,7 +4777,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     auto al16 = [](const void* p, long long ld) {
         return ((uintptr_t)p % 16) == 0 && ld % (long long)kGatherWideCols == 0;
     };
-    const bool wide_ok = (ew->dtype == RAD_BF16 || ew->dtype == RAD_F32) && !small &&
+    const bool wide_ok = !ad && (ew->dtype == RAD_BF16 || ew->dtype == RAD_F32) && !small &&
                          top_k <= (long long)kGatherWideSlots &&
                          n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
                          al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
@@ -4814,7 +4838,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
              self ? (const int32_t*)sorted->data : nullptr, (uint32_t)T,                         \
              sh ? (const uint16_t*)sh->data : nullptr,                                           \
              sh ? (const uint16_t*)sg->data : nullptr,                                           \
-             (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
+             (uint32_t)sh_ld, (uint32_t)sg_ld, sig,                                              \
+             ad ? (const uint16_t*)ad->data : nullptr, (uint32_t)ad_ld)
     if (narrow) {
         if (ew->dtype == RAD_F32) {
             if (chain) {

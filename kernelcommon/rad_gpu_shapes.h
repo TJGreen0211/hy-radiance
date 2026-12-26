@@ -684,7 +684,8 @@ extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(const RadParam* 
                              opd((uint32_t)RAD_I32, nl + 1),
                              opd((uint32_t)RAD_I32, nl),
                              opd((uint32_t)RAD_BF16, M, 1),
-                             opd((uint32_t)RAD_I32, M * k) };
+                             opd((uint32_t)RAD_I32, M * k),
+                             opd_none() };   /* E-01's drop mask: optional, libr4d's alone */
     RAD_SHAPE_PICK(l);
 }
 extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
@@ -1969,6 +1970,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_scatter_inv)(const RadParam* p, int n_p, 
         opd((uint32_t)RAD_I32, ne + 1),
         opd((uint32_t)RAD_I32, ne),
         opd((uint32_t)RAD_I32, M * k),
+        opd_none(),   /* E-01's drop mask: optional, libr4d's alone */
     };
     RAD_SHAPE_PICK(l);
 }
@@ -2104,6 +2106,8 @@ extern "C" int RAD_SHAPES_FN(shape_moe_gather)(const RadParam* p, int n_p, int o
         opd(D, M, n),
         opd(D, M),
         opd(D, M, n),
+        /* moe_gather_inv's `addend` (E-01): optional, libr4d's alone; moe_gather has six. */
+        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }

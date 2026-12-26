@@ -1653,6 +1653,8 @@ AVX_KERNEL(router_gemm_topk_scatter) {
 extern "C" int AVX_FN(avx_router_sigmoid_topk)(const RadArgs*, RadStream);
 
 AVX_KERNEL(router_sigmoid_gemm_topk_scatter) {
+    /* E-01's optional operand 10 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 10 && a->t && a->t[10].data) return RAD_E_UNSUPPORTED;
     if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     for (int i : {0, 1, 3, 4, 5, 6, 7, 8})
         if (!a->t[i].data) return RAD_E_INVAL;

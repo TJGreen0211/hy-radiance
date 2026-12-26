@@ -232,6 +232,8 @@ int ref_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
 /* BF16/F32 router GEMM producing F32 logits, followed by sigmoid correction-bias top-k selection,
  * stable counting sort and optional inverse permutation table in one op. */
 int ref_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s) {
+    /* E-01's optional operand 10 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 10 && a->t && a->t[10].data) return RAD_E_UNSUPPORTED;
     if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     for (int i : {0, 1, 3, 4, 5, 6, 7, 8})
         if (!a->t[i].data) return RAD_E_INVAL;

@@ -47,9 +47,22 @@ __device__ __forceinline__ float gather_mac(float wj, float x, float acc) {
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y, uint32_t M, uint32_t n,           \
     uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,                               \
     const int32_t* __restrict__ sorted, uint32_t T, const uint16_t* __restrict__ sh,             \
-    const uint16_t* __restrict__ sg, uint32_t sh_ld, uint32_t sg_ld, int sig
+    const uint16_t* __restrict__ sg, uint32_t sh_ld, uint32_t sg_ld, int sig,                    \
+    const uint16_t* __restrict__ ad, uint32_t ad_ld
 #define R4D_MG_ARGS                                                                              \
-    ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sorted, T, sh, sg, sh_ld, sg_ld, sig
+    ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sorted, T, sh, sg, sh_ld, sg_ld, sig, ad, ad_ld
+
+/* The addend (moe_gather_inv's optional `addend`, E-01): bf16 rows another card wrote -- an expert
+ * helper's partial over the experts this rank's sort dropped -- read at system scope, past any line
+ * of them this card's L2 still holds (E-01 D8). Added to the routed sum before it is rounded. */
+__device__ __forceinline__ uint32_t addend_word(const uint16_t* __restrict__ ad, size_t at) {
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(ad + (at & ~(size_t)1));
+#ifdef __HIP_MEMORY_SCOPE_SYSTEM
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else   /* the host emulator */
+    return *(const volatile uint32_t*)p;
+#endif
+}
 template <uint32_t NTHR, bool F32, uint32_t TOPK = 0, uint32_t COLS = 1>
 __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* s_w) {
     const uint32_t t = blockIdx.x;
@@ -91,6 +104,11 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                 const float wj = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
                 acc = gather_mac<F32>(wj, bf16_to_f32(ye[(size_t)i * ye_ld + c]), acc);
             }
+            if (ad) {
+                const size_t at = (size_t)t * ad_ld + c;
+                const uint32_t v = addend_word(ad, at);
+                acc += bf16_to_f32((uint16_t)((at & 1) ? (v >> 16) : (v & 0xFFFFu)));
+            }
             const uint16_t g = f32_to_bf16(acc);
             if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
             /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
@@ -129,6 +147,14 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                                                      acc[2 * q]);
                     acc[2 * q + 1] = gather_mac<F32>(wj[j], bf16_to_f32((uint16_t)(d[q] >> 16)),
                                                      acc[2 * q + 1]);
+                }
+            }
+            if (ad) {
+#pragma unroll
+                for (uint32_t q = 0; q < 4; ++q) {
+                    const uint32_t v = addend_word(ad, (size_t)t * ad_ld + c + 2 * q);
+                    acc[2 * q]     += bf16_to_f32((uint16_t)(v & 0xFFFFu));
+                    acc[2 * q + 1] += bf16_to_f32((uint16_t)(v >> 16));
                 }
             }
             const uint32_t s[4] = { shv.x, shv.y, shv.z, shv.w };

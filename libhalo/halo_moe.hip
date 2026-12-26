@@ -510,6 +510,8 @@ extern "C" int halo_rad_moe_scatter(const RadArgs* a, RadStream s) {
 /* moe_scatter that also writes, for every slot, its row in `sorted_tok` (-1 when dropped): the table
  * moe_gather_inv reads instead of rebuilding it from `sorted_tok`. Same sort, same scratch. */
 extern "C" int halo_rad_moe_scatter_inv(const RadArgs* a, RadStream s) {
+    /* E-01's optional operand 5 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 5 && a->t && a->t[5].data) return HALO_NO(RAD_E_UNSUPPORTED);
     const RadTensor* inv = halo_opt(a, 4);
     if (!inv) return HALO_NO(RAD_E_INVAL);
     return halo_moe::moe_scatter_body(a, s, inv);
@@ -534,6 +536,8 @@ extern "C" int halo_rad_moe_gather(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int halo_rad_moe_gather_inv(const RadArgs* a, RadStream s) {
+    /* E-01's optional operand 6 (an expert helper's drop mask or partial) is libr4d's: refused here */
+    if (a && a->n_t > 6 && a->t && a->t[6].data) return HALO_NO(RAD_E_UNSUPPORTED);
     HaloChainScope halo_chs_(halo_chain_small(a, 1024));   /* halo_chain.h */
     return halo_moe::moe_gather_body(a, s, true);
 }

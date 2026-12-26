@@ -2860,6 +2860,17 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool rfused = op_router_fused && rows <= router_fused_rows;
     const bool sgfused = op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_scatter_rows;
     const bool sfused = !sgfused && op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    /* The experts an expert helper computes on this pass (rad_helper_mask; E-01 D3): the sort
+     * drops their slots, so no routed GEMM reads them and the gather adds nothing for them. Only
+     * the sorts with an inverse take the mask; a pass that would sort without it fails rather
+     * than also computing what the helper returns. */
+    const void* hmask = rad_helper_mask(c_, layer, rows);
+    const RadOperand hm = hmask ? praw(hmask, RAD_U32, (ne + 31) / 32) : RAD_NONE;
+    if (hmask && (!scatter_inv || rfused || (c.ext_router && ext_scatter) ||
+                  (!sgfused && !sfused && op_topk_scatter && rows <= topk_scatter_rows))) {
+        (void)rad_step_fail(c_, "expert helper: this layer's routing sort takes no drop mask");
+        return;
+    }
     if (sgfused) {
         RAD_ISSUE_N(c_, op_sigmoid_gemm_scatter, rows,
                     brow_slice(glm_router.w.input, r0, rows, glm_router.g.n_embd),
@@ -2867,7 +2878,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
-                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
+                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE, hm);
     } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2875,7 +2886,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.ew, r0, rows, k), brows(w.sorted, rows * k),
                     brows(w.eoff, ne + 1), ecnt,
                     sigmoid_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
+                    scatter_inv ? brows(w.inv, rows * k) : RAD_NONE, hm);
     } else if (c.sigmoid_router) {
         if (glm_router.masked() && vl_mask_)
             glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
@@ -2912,7 +2923,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         if (scatter_inv)
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
-                        brows(w.inv, rows * k));
+                        brows(w.inv, rows * k), hm);
         else
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
@@ -2925,6 +2936,19 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(gin_q, r0, rows, g.n_embd),
                     brow_slice(gin_s, r0, rows, g.n_embd / gin_g));
+    /* The expert helper's copy-out (rad_helper_send; notes/backlog/design/E-01.md D5): the codes the
+     * routed GEMMs read, their scales, and the routing, here where all four are written. A no-op
+     * on a rank paired with no helper. The partial comes back just before the gather. */
+    {
+        const RadHelperPart hp[4] = {
+            { gin_q, r0, g.n_embd },                            /* int8 or E4M3 codes */
+            { gin_s, r0, (g.n_embd / gin_g) * 4 },              /* f32 scale a group */
+            { w.ids, r0, k * 4 },                               /* i32 */
+            { w.ew, r0, k * (c.sigmoid_router ? 4 : 2) },       /* f32, or bf16 */
+        };
+        /* the partial comes back as bf16 rows (rad_helper_partial) */
+        (void)rad_helper_send(c_, layer, hp, 4, rows, g.n_embd * 2);
+    }
 
     /* The grouped GEMMs: each table operand is the first handle of its run plus its length; the
      * run layouts are declare()'s, and the cohort launch helper below reads them. */
@@ -2948,7 +2972,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     (void)rad_expert_prefetch_step(c_, layer);
     /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
     bool ct_posted = false;
-    if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+    /* Not on a pass the expert helper serves: the CPU tail takes host-pool experts out of the
+     * GEMMs' runs by its own plan, which does not know the helper's drop mask. */
+    if (!hmask && ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
@@ -3148,11 +3174,30 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (c.calib_exp_hook.fn)
         c.calib_exp_hook.fn(c_, c.calib_exp_hook.arg, layer, r0, rows, *this);
 
+    /* The expert helper's partial (rad_helper_send above): the rank's queue waits for it here,
+     * behind its own experts and the shared arm, which are the window the helper overlaps. */
+    (void)rad_helper_recv(c_, layer);
+    /* The helper's partial over the experts this rank dropped (rad_helper_mask), bf16 [rows,
+     * n_embd]: moe_gather_inv adds it to the routed sum (its `addend`). Only that gather takes
+     * it; a pass that would sum elsewhere fails rather than lose the helper's experts. */
+    const void* hpart = rad_helper_partial(c_, layer, rows);
+    if (hpart && (!gather_inv || (!op_combine && gather_taken(g, T, gather_out_rows, gather_out_rows6)))) {
+        (void)rad_step_fail(c_, "expert helper: this layer's gather takes no helper partial");
+        return;
+    }
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
-     * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+     * the block's delta into `h.x`. moe_gather has six operands, moe_gather_inv a seventh, the
+     * optional addend. */
+    if ((op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) && gather_inv)
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
-                    brows(gather_inv ? w.inv : w.sorted, rows * k),
+                    brows(w.inv, rows * k),
+                    gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                    gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd),
+                    hpart ? praw2(hpart, RAD_BF16, rows, g.n_embd) : RAD_NONE);
+    else if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+        RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
+                    brows(w.sorted, rows * k),
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));

@@ -894,7 +894,8 @@ extern "C" int gen_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
         return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
     GEN_RET(opd(D, M, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(D, M, k), opd(kI32, M * k),
-            opd(kI32, nl + 1), opd(kI32, nl), opd(kBF16, M, 1), opd(kI32, M * k));
+            opd(kI32, nl + 1), opd(kI32, nl), opd(kBF16, M, 1), opd(kI32, M * k),
+            opd_none() /* E-01's drop mask, libr4d's alone */);
 }
 
 extern "C" int gen_shape_router_sigmoid_group_topk_scatter(const RadParam* p, int n_p, int operand,
