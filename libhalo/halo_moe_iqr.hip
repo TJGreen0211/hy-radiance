@@ -261,6 +261,9 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
      * K, bits 8+ `parts` (r4d_moe.hip's). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
     const uint32_t parts = mode >> 8;
+    /* mode bit 4 (`zero_tail` 0): leave dropped slots' rows unwritten, for a caller whose gather
+     * never reads them (the expert helper's fixed-height chain, where they are most of the rows). */
+    const bool keep_tail = (mode >> 4) & 1u;
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
@@ -284,7 +287,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         e = map[1 + 2 * bx];
         rs = map[2 + 2 * bx];
         if (e == kTail) {
-            zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
+            if (!keep_tail) zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
             return;
         }
         if constexpr (PK) {
@@ -344,7 +347,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         lds_barrier();
         /* The tile's dropped slots, by one of its blocks. */
         const uint32_t live = (uint32_t)off[n_expert];
-        if (jrun == 0 && live < rN) zero_rows(r0 > live ? r0 : live, rN);
+        if (jrun == 0 && live < rN && !keep_tail) zero_rows(r0 > live ? r0 : live, rN);
         if (jrun >= s_sel[3]) return;
         e = s_sel[0];
         rs = s_sel[1];
@@ -887,7 +890,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
-             (uint32_t)parts << 8;
+             (uint32_t)parts << 8 | (halo_geti_or(a, "zero_tail", 1) == 0 ? 16u : 0u);
 
     if (band) {
         g.map = nullptr;

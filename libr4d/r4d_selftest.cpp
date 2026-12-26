@@ -237,7 +237,8 @@ static bool g_cdna = false;
 
 static bool arch_matches_selftest(const char* arch) {
     if (g_cdna) return std::strncmp(arch, "gfx908", 6) == 0;
-    if (g_halo) return std::strncmp(arch, "gfx115", 6) == 0;
+    /* gfx1100 (RX 7900 XTX) is the expert helper's card: libhalo's rows run there too. */
+    if (g_halo) return std::strncmp(arch, "gfx115", 6) == 0 || std::strncmp(arch, "gfx1100", 7) == 0;
     return std::strncmp(arch, "gfx1201", 7) == 0 || std::strncmp(arch, "gfx1200", 7) == 0;
 }
 

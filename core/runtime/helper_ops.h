@@ -62,7 +62,8 @@ public:
     HelperOps& operator=(const HelperOps&) = delete;
     ~HelperOps() { close(); }
 
-    /* Loads libhalo from `lib`, finds the rows, checks the geometry. Host only; no device memory. */
+    /* Loads libhalo from `lib` and libgeneric beside it (the clamped SwiGLU's row lives there since
+     * 2.13), finds the rows, checks the geometry. Host only; no device memory. */
     int open(const std::string& lib, const HelperGeom& g);
     /* An expert's stored form, relaid from its planes by the rows' hooks. `unit` holds the
      * expert's bytes as read from the container at file offset `unit_off` (`unit_bytes` long; a read,
@@ -91,6 +92,7 @@ private:
 
     HelperGeom g_;
     void* lib_ = nullptr;
+    void* gen_ = nullptr;   /* libgeneric.so, from the same directory */
     const RadKernelInfo *k_sort_ = nullptr, *k_gu_ = nullptr, *k_sw_ = nullptr, *k_q_ = nullptr,
                         *k_dn_ = nullptr, *k_ga_ = nullptr;
     /* The five-bit down projection's pair (w5nl64a8h against rotated E4M3), where libhalo has it. */
