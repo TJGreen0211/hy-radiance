@@ -603,16 +603,22 @@ static int drafter(RadBuilder* b, Model& m) {
         const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
         const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
         const int lc_vocab_row = s.world > 1 ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-        one.push_back({ "dfly.logit_correct_embed_norm.weight", "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.logit_correct_hidden_norm.weight", "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.logit_correct_gate.weight", "logit_correction.gate_proj.weight", false, lc_ff, 2 * E, true, lc_row });
-        one.push_back({ "dfly.logit_correct_up.weight", "logit_correction.up_proj.weight", false, lc_ff, 2 * E, true, lc_row });
-        one.push_back({ "dfly.logit_correct_down.weight", "logit_correction.down_proj.weight", false, lc_rank, lc_ff, true, lc_col });
-        one.push_back({ "dfly.logit_correct_out.weight", "logit_correction.out_proj.weight", false, s.n_vocab, lc_rank, true, lc_vocab_row });
+        {   /* a container the fork's DFly2.1 port wrote names these dfly.lc_* (Dfly::lcp) */
+            RadEncoding e{};
+            if (!weight_enc(b, "dfly.logit_correct_gate.weight", &e) && weight_enc(b, "dfly.lc_gate.weight", &e))
+                m.df.lcp = "dfly.lc_";
+        }
+        const char* lcp = m.df.lcp.c_str();
+        one.push_back({ nm.f("%sembed_norm.weight", lcp), "logit_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ nm.f("%shidden_norm.weight", lcp), "logit_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+        one.push_back({ nm.f("%sgate.weight", lcp), "logit_correction.gate_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ nm.f("%sup.weight", lcp), "logit_correction.up_proj.weight", false, lc_ff, 2 * E, true, lc_row });
+        one.push_back({ nm.f("%sdown.weight", lcp), "logit_correction.down_proj.weight", false, lc_rank, lc_ff, true, lc_col });
+        one.push_back({ nm.f("%sout.weight", lcp), "logit_correction.out_proj.weight", false, s.n_vocab, lc_rank, true, lc_vocab_row });
         if (m.df.own_head)
             one.push_back({ "dfly.output.weight", "lm_head.weight", false, s.n_vocab, E, true, lc_vocab_row });
         if (m.df.lc_slots > 0)
-            one.push_back({ "dfly.logit_correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+            one.push_back({ nm.f("%sslot_scale", lcp), "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
     }
     one.push_back({ "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
     if (m.df.enable_conf) {

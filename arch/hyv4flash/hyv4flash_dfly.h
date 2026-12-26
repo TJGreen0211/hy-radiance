@@ -85,6 +85,10 @@ struct Dfly {
     int64_t lc_rank = 128, lc_ff = 0, lc_slots = 0;
     bool enable_conf = true;
     bool conf_with_lc = false;
+    /* The logit correction's weight-name prefix: "dfly.logit_correct_", or "dfly.lc_" in a
+     * container converted by the fork's DFly2.1 port (Dec 2026, notes/backlog/design/D-21.md), whose
+     * weights are otherwise the same (hyv4flash.cpp picks it from what the container holds). */
+    std::string lcp = "dfly.logit_correct_";
     /* the short block the core stages under load (rad_drafter_short_block, --draft-short-from):
      * kShortBlock rows, declared when the drafter's own block is longer (depth 4..5 for DFly2,
      * depth 5..7 for DFly2.1). The draft is causal (dfly_sel gives a row the keys up to its own
@@ -529,13 +533,13 @@ struct Dfly {
             need("dfly.correct_up.weight", c_up, true);
             need("dfly.correct_down.weight", c_down, true);
         } else if (enable_lc) {
-            need("dfly.logit_correct_hidden_norm.weight", c_hnorm);
-            need("dfly.logit_correct_embed_norm.weight", c_enorm);
-            need("dfly.logit_correct_gate.weight", c_gate, true);
-            need("dfly.logit_correct_up.weight", c_up, true);
-            need("dfly.logit_correct_down.weight", c_down, true);
-            need("dfly.logit_correct_out.weight", lc_out, true);
-            if (lc_slots > 0) need("dfly.logit_correct_slot_scale", lc_slot_scale);
+            need((lcp + "hidden_norm.weight").c_str(), c_hnorm);
+            need((lcp + "embed_norm.weight").c_str(), c_enorm);
+            need((lcp + "gate.weight").c_str(), c_gate, true);
+            need((lcp + "up.weight").c_str(), c_up, true);
+            need((lcp + "down.weight").c_str(), c_down, true);
+            need((lcp + "out.weight").c_str(), lc_out, true);
+            if (lc_slots > 0) need((lcp + "slot_scale").c_str(), lc_slot_scale);
             if (own_head) need("dfly.output.weight", head_own, true);
         }
         need("dfly.output_norm.weight", out_norm);
@@ -1171,16 +1175,16 @@ struct Dfly {
             op_ar_c = decl_all_reduce(b, g, E, cd, &rc);
             RAD_ARCH_TRY(rc);
         } else if (enable_lc) {
-            RAD_ARCH_TRY(linear(c_g, "dfly.logit_correct_gate", gtop, S, Cw, 2 * E, c_gate, ccat, cg,
+            RAD_ARCH_TRY(linear(c_g, lcp + "gate", gtop, S, Cw, 2 * E, c_gate, ccat, cg,
                                 RAD_SHARD_ROW, {}, true, depth * S));
-            RAD_ARCH_TRY(linear(c_u, "dfly.logit_correct_up", gtop, S, Cw, 2 * E, c_up, ccat, cup,
+            RAD_ARCH_TRY(linear(c_u, lcp + "up", gtop, S, Cw, 2 * E, c_up, ccat, cup,
                                 RAD_SHARD_ROW, {}, true, depth * S));
-            RAD_ARCH_TRY(linear(c_d, "dfly.logit_correct_down", gtop, S, lc_rank, Cw, c_down, cff,
+            RAD_ARCH_TRY(linear(c_d, lcp + "down", gtop, S, lc_rank, Cw, c_down, cff,
                                 lc_low, RAD_SHARD_COL, {}, true));
             int rc = RAD_OK;
             op_ar_c = decl_all_reduce(b, g, lc_rank, lc_low, &rc);
             RAD_ARCH_TRY(rc);
-            RAD_ARCH_TRY(linear(c_out, "dfly.logit_correct_out", gtop, S, Vr, lc_rank, lc_out,
+            RAD_ARCH_TRY(linear(c_out, lcp + "out", gtop, S, Vr, lc_rank, lc_out,
                                 lc_low, lc_delta, RAD_SHARD_ROW, {}, true));
         }
         for (int64_t k = 0; k < depth; ++k) {
