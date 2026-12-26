@@ -5,6 +5,38 @@ own work is `855f2b6b..dfly21` (the last upstream merge is 855f2b6b): 63 files, 
 outside notes/docs. Upstream changed ~276K lines since then (squashed releases, so 855f2b6b is not
 an ancestor of main).
 
+## Status (Dec 26, code-only pass done; nothing built or run)
+Ported, as local commits on `up213-port` (90 files, +6,809 / -180 outside notes and docs):
+
+| Piece | Commits | Notes |
+|---|---|---|
+| XTX helper runtime, bring-up, placement, live view | 0e38bb29, a52fab4a | helper files carried; the hooks redone against 2.13's engine_bringup, mover, planner, stager |
+| Ranks' side: drop mask on every sort form, gather addend, MoeQ copy-out/wait | 4094a344 | in 2.13's shared schema table (abi/rad_op_schemas.h) and kernelcommon's fuse rule; the wide prefill gather is off when an addend is present (`wide_ok = !ad`), a possible prefill cost |
+| libhalo for gfx1100, helper reads libgeneric too | 0f6567fa | libhalo's rad_plugin_open still declines here, so the engine never loads it; HelperOps dlopens it directly. zero_tail ported |
+| On-card checks for the mask and addend | 5f159c7d | r4d_selftest |
+| DFly2.1 drafter, rad-convert --score-calib, Hy4 recipes | 4f4084b8 | 5 conflicts in hyv4flash_dfly.h resolved by hand |
+| Disk prompt cache and X-Radiance-Cache: retain | 0d09a0d1, 7dece71a, c44cd1d2 | kvtier disk records, kept conversations and the store's import/page-in/export in prefix.cpp, pcstore/pchash/engine_pcache, options in the opt_* table, metrics, header. `--prefix-cache-dir` and `--prefix-cache-save` are refused together. Page-in keys from media_keys |
+| Deploy configs, E-01 notes | 130c92ff | |
+
+Not needed on 2.13: the start-up crash fix (e7a4de65; 2.13 has no kernel-scratch scan), the
+Hy4 vision `max_seg` fix (upstream has it), the per-library schema edits (one shared table now),
+the 5-bit down rows (upstream has them).
+
+Deferred to the build window:
+- Tests: hyv4flash_arch_test and hyv4flash_convert_test (DFly2.1 cases; 6,700 lines on the old
+  fakes, upstream deleted both), pcstore_test, mem_test (kept conversations, disk records),
+  helper_alone_test, place_test, engine_e2e_test, server_test (retain header), config_test,
+  format_test, trigger_test, r4d_emu test_moefuse.
+- halo_selftest's Hy4 perf extras (--hy4, --draw).
+
+Estimate for the window (production stopped):
+1. First build: expect compile errors, since none of this has been compiled. 1-3 hours of fixing,
+   at the build's ~30 min a pass.
+2. Full suite plus the re-homed tests and on-card self-tests: 1-2 hours, more if a port bug shows.
+3. Bench against dfly21 with the helper on (1/4/8 streams, 5 agents, cold 40K), KV size, RAM,
+   retain page-in after a restart: about 1 hour.
+So one long window (4-6 hours) or two shorter ones. The gain with the helper on is unmeasured.
+
 ## Why port
 No-helper timing runs (same config, KV 689K vs 684K tokens a card): main decode pass 21.8 vs 17.2 ms
 at c1, ~30.5 vs ~24.2 at c4, ~42.0 vs ~35.5 at c8; cold 40K prompt beside 5 agents 28.9 vs 16.8 s.
