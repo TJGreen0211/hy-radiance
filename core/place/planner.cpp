@@ -785,7 +785,12 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.site = Site::Device;
             mu.reason = "fits in vram";
             mu.copy = false;
+            mu.helper = false;
+            mu.helper_only = false;
         }
+        /* The helpers' band (E-01 D7): the first pooled trunk experts after the residents, while
+         * the helpers have room. */
+        int64_t band_room = in_.helper_bytes, band_left = in_.helper_max, band_n = 0;
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
         fall = HostFall{host_spent, p->host_budget, ssd_};
@@ -826,6 +831,27 @@ int Planner::assign_expert_tiered(Plan* p) {
             /* A pooled expert is movable, since heat promotes from the pool. A file-tier one has
              * no pool slot to promote from; the file stager reads it a layer at a time. */
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
+            const int64_t whole =
+                mu.layer >= 0 && (size_t)mu.layer < in_.helper_expert_bytes.size() &&
+                        in_.helper_expert_bytes[(size_t)mu.layer] > 0
+                    ? in_.helper_expert_bytes[(size_t)mu.layer]
+                    : mu.bytes * std::max(1, in_.world_size);
+            if (mu.tier == Tier::HostPinned && mu.expert >= 0 && mu.layer >= 0 &&
+                mu.layer < in_.n_trunk_layers && !mu.draft_head && band_left != 0 &&
+                whole <= band_room) {
+                band_room -= whole;
+                if (band_left > 0) --band_left;
+                mu.helper = true;
+                mu.reason = "expert helper's band; pooled copy kept";
+                /* E-01h: past the kept share the rank holds no copy, so the pool gives the slot
+                 * back and heat never sees the unit. */
+                if (in_.helper_keep >= 0 && band_n++ >= in_.helper_keep) {
+                    fall.host_used -= mu.slot_bytes;
+                    mu.helper_only = true;
+                    mu.movable = false;
+                    mu.reason = "expert helper's band; the helper's alone, no copy on this rank";
+                }
+            }
         }
 
         /* Copyless-resident model (--copyless-residents): a resident's host copy is funded out of
@@ -1098,8 +1124,14 @@ void Planner::finish(const Program& prog, Plan* p) {
     /* Copy each unit's decision onto its weights, which is what the rest of the engine reads. */
     p->weight.assign(prog.weights.size(), Placement{});
     p->totals = Plan::Totals{};
+    p->helper_only_units = 0;
+    p->helper_only_bytes = 0;
     for (int32_t i = 0; i < (int32_t)p->units.size(); ++i) {
         const MoveUnit& mu = p->units[(size_t)i];
+        if (mu.helper_only) {
+            ++p->helper_only_units;
+            p->helper_only_bytes += mu.slot_bytes;
+        }
         for (rad_weight w : mu.weights) {
             Placement& pl = p->weight[w];
             pl.tier = mu.tier;
@@ -1108,7 +1140,7 @@ void Planner::finish(const Program& prog, Plan* p) {
             pl.unit = i;
             pl.reason = mu.reason;
             pl.bytes = weight_bytes(prog.weights[w]);
-            p->totals.bytes[(int)mu.tier] += pl.bytes;
+            if (!mu.helper_only) p->totals.bytes[(int)mu.tier] += pl.bytes;
             if (mu.host_forced) p->forced_host_used += pl.bytes;
         }
     }
@@ -1550,6 +1582,19 @@ std::string Plan::report(const Program& prog) const {
         s += fmt("  pinned hot    %12s  %12lld   (--expert-pin-top: resident, heat never demotes them, "
                  "share above %.4g of %lld)\n", "-", (long long)pinned_units, (double)pin_threshold,
                  (long long)profile_units);
+    {
+        int64_t band = 0, band_bytes = 0;
+        for (const MoveUnit& mu : units)
+            if (mu.helper && !mu.helper_only) { ++band; band_bytes += mu.bytes; }
+        if (band)
+            s += fmt("  helper band   %12s  %12lld   (--expert-helpers: a helper computes them on the passes "
+                     "it serves; %s of pooled shards kept here)\n", "-",
+                     (long long)band, humanb(band_bytes).c_str());
+        if (helper_only_units)
+            s += fmt("  helper alone  %12s  %12lld   (--expert-helpers: band experts with no copy here; "
+                     "%s of host pool not taken)\n", "-",
+                     (long long)helper_only_units, humanb(helper_only_bytes).c_str());
+    }
     if (ngram_copy_bytes)
         s += fmt("  n-gram copy   %12s  %12s   (--ngram-placement ram, %s, filled at load)\n",
                  "-", humanb(ngram_copy_bytes).c_str(),

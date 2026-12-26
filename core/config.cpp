@@ -1143,6 +1143,14 @@ const std::vector<ConfigOpt>& config_opts() {
                     return true;
                 },
                 [](const Config& c) { return c.checkpoint_dtype; }),
+        opt_str("--expert-helpers", "LIST",
+                "cards that are not ranks, linked to the ranks as expert\n"
+                "                                    helpers (PCI addresses or device ordinals; helper h pairs\n"
+                "                                    with rank h mod --tp): a band of pooled experts is computed\n"
+                "                                    on the helper (libhalo) and dropped by the ranks (E-01).\n"
+                "                                    RADIANCE_HELPER_HOST_KEEP, _PREFILL, _TIMING, _CHECK and\n"
+                "                                    _KEEPALIVE=0 tune it",
+                &Config::expert_helpers, "none"),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",

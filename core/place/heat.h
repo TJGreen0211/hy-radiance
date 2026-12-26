@@ -279,6 +279,8 @@ public:
      * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
     bool can_demote_unit(int32_t unit) const;
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
+    /* A unit's credit per routed slot (1 by default); set at bringup, before any routing. */
+    void set_credit_weight(int32_t unit, float w);
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
      * `res_count_`). `pick` uses it on an exact heat tie, and so must anything else that chooses. */
     int32_t layer_residents(int32_t unit) const {
@@ -312,6 +314,9 @@ private:
      * translate (-1 for a hole); everything outside the position arrays is indexed by MoveUnit
      * index, as in the plan. */
     std::vector<float>   heat_;               /* by position */
+    /* What a routed slot credits a position, 1 but for an expert helper's band (E-01): a miss of
+     * one costs the helper's compute, not a host read, so it is worth far less of a slab slot. */
+    std::vector<float>   credit_w_;
     std::vector<int32_t> pos_;                /* unit -> position */
     std::vector<int32_t> unit_at_;            /* position -> unit, -1 for a hole */
     /* Per position, what step() ranks it as: 0 not a candidate (fixed, in flight, or a hole), 1 a

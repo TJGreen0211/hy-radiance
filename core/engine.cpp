@@ -3,6 +3,7 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#include "runtime/helper.h"
 #include "place/expert_memory.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -1175,6 +1176,47 @@ void Engine::drain_p2p_snaps() {
     for (auto& kv : pending) (void)sync_dev_events(kv.second.d2h_ev, kv.second.d2h_dev);
 }
 
+/* Detach every link from its rank, then close it: the close logs the link's counters, releases a
+ * helper queue parked on a wait and joins its thread. The ranks are idle by now. */
+void Engine::close_helpers() {
+    if (helper_band_units_ > 0)
+        for (auto& r : ranks_) {
+            const Ctx::HelperMaskStats m = r->ctx.helper_mask_stats();
+            RAD_INFO("expert helpers: rank %d issued %lld routed layers with the band dropped (%lld of them "
+                     "passes over %d rows), %lld whole on passes over the links' rows, %lld whole on lane 1",
+                     r->index, (long long)m.masked, (long long)m.tall_masked, kHelperMaxRows, (long long)m.tall,
+                     (long long)m.lane1);
+        }
+    for (auto& r : ranks_) {
+        r->ctx.helper_attach(nullptr);
+        r->ctx.helper_attach_tall(nullptr);
+        r->ctx.helper_tall(0);
+        r->ctx.helper_band(nullptr, 0, 0);
+    }
+    for (size_t i = 0; i < helper_masks_.size(); ++i) {
+        if (i < hmask_ev_.size() && hmask_ev_[i]) { (void)rad_event_sync(hmask_ev_[i]); rad_event_destroy(hmask_ev_[i]); }
+        if (i < hmask_pin_.size() && hmask_pin_[i]) rad_dev_free(hmask_pin_[i], RAD_MEM_HOST_PINNED);
+        rad_dev_free(helper_masks_[i], RAD_MEM_DEVICE);
+    }
+    helper_masks_.clear();
+    hmask_ev_.clear();
+    hmask_pin_.clear();
+    /* The ops' buffers and the band stay with a computing helper's parked queue (HelperLink::close):
+     * its queued packets name them. */
+    if (helper_ops_ && helper_ops_->ready()) {
+        (void)helper_ops_.release();
+        helper_slab_ = nullptr;
+    }
+    if (helper_ops_tall_ && helper_ops_tall_->ready()) (void)helper_ops_tall_.release();
+    helper_ops_tall_.reset();
+    helper_ops_.reset();
+    if (helper_slab_) rad_dev_free(helper_slab_, RAD_MEM_DEVICE);
+    helper_slab_ = nullptr;
+    helper_off_.clear();
+    for (auto& h : helpers_) if (h) h->close();
+    helpers_.clear();
+}
+
 Engine::~Engine() {
     export_pump_stop();
     if (p2p_stream_sink_) p2p_stream_sink_->close();
@@ -1232,6 +1274,7 @@ Engine::~Engine() {
                  (unsigned long long)r->ctx.route_dropped());
         RAD_INFO("%s", r->mover.report().c_str());
     }
+    close_helpers();
     /* Drain the transfer streams before the contexts. Ctx::shutdown drains the compute streams
      * and frees the arena, but the mover's stream also copies into the arena (the prefill
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
@@ -1679,10 +1722,59 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
+/* The band's masks follow residency: a band expert resident in VRAM on every rank is computed by
+ * the ranks, the rest by the helper (rank 0 sends the layer's mask with its rows, so the helper
+ * computes exactly what the ranks drop). Every 16th step boundary, with every rank thread parked: a
+ * changed mask is copied to each rank's table on its compute stream, ahead of the step's passes,
+ * and only when every rank's previous copy has landed, so all ranks change at the same step. A
+ * residency the mask has not caught up with costs speed only: the ranks keep the pooled copies. */
+void Engine::helper_mask_refresh() {
+    if (band_units_.empty() || helper_masks_.size() != ranks_.size() || hmask_words_ <= 0) return;
+    if (++hmask_tick_ % 16 != 0) return;
+    for (RadEvent e : hmask_ev_)
+        if (!e || rad_event_query(e) == 0) return;   /* the last copy is still queued */
+    std::vector<uint32_t> want(hmask_now_.size(), 0u);
+    int64_t dropped = 0;
+    for (const HelperBandUnit& bu : band_units_) {
+        bool all = true;
+        for (size_t ri = 0; ri < ranks_.size() && all; ++ri) {
+            const Rank& r = *ranks_[ri];
+            const int32_t u = bu.unit[ri];
+            const Tier t = u < 0 ? Tier::HostPinned
+                                 : r.heat.enabled() ? r.heat.tier_published(u) : r.plan.units[(size_t)u].tier;
+            all = t == Tier::VRAM;
+        }
+        if (all) continue;
+        want[(size_t)bu.layer * hmask_words_ + (size_t)(bu.expert / 32)] |= 1u << (bu.expert % 32);
+        ++dropped;
+    }
+    std::vector<uint32_t> tall(want.size(), 0u);
+    for (size_t i = 0; i < want.size() && i < tall_bits_.size(); ++i) tall[i] = want[i] & tall_bits_[i];
+    if (want == hmask_now_ && tall == hmask_tall_) return;
+    const int64_t half = (int64_t)want.size() * 4, bytes = 2 * half;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        if (rad_dev_set(r.device) < 0 || !hmask_pin_[ri]) return;
+        std::memcpy(hmask_pin_[ri], want.data(), (size_t)half);
+        std::memcpy((uint8_t*)hmask_pin_[ri] + half, tall.data(), (size_t)half);
+        if (rad_memcpy_async(helper_masks_[ri], hmask_pin_[ri], bytes, r.ctx.stream()) < 0 ||
+            rad_event_record(hmask_ev_[ri], r.ctx.stream()) < 0) {
+            RAD_ERR("expert helpers: the band mask's copy to rank %d failed", r.index);
+            step_status_.store(RAD_E_DEVICE, std::memory_order_release);
+            return;
+        }
+    }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    hmask_now_ = std::move(want);
+    hmask_tall_ = std::move(tall);
+    hmask_dropped_ = dropped;
+}
+
 int Engine::prepare_release(const RadBatch* b) {
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
     if (const int as = arena_step(b); as < 0) return as;
+    helper_mask_refresh();
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is

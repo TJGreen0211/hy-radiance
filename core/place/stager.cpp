@@ -234,8 +234,18 @@ int PrefillStager::take(int64_t want, bool partial, int32_t* out) {
 int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     *got = kLater;
     const Layer& L = layers_[(size_t)li];
+    const std::vector<int32_t>* units = &L.units;
+    if (skip_mask_) {
+        keep_.clear();
+        for (int32_t u : L.units) {
+            const int32_t b = (size_t)u < skip_bit_.size() ? skip_bit_[(size_t)u] : -1;
+            if (b >= 0 && ((*skip_mask_)[(size_t)b / 32] >> (b % 32) & 1u)) continue;
+            keep_.push_back(u);
+        }
+        units = &keep_;
+    }
     int64_t unit = 0;
-    const int64_t need = mover_->stage_need(L.units, &unit);
+    const int64_t need = mover_->stage_need(*units, &unit);
     if (need <= 0) { *got = kNone; return RAD_OK; }
     if (!now && need > ring_ / 2) return RAD_OK;
     /* A place that wraps past the region's end is two stretches, and the first may end with less
@@ -251,7 +261,7 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
-    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
+    RAD_TRY(mover_->stage_units(*units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
     if (p.staged.empty()) {
         /* The gate paced this layer only; kept, it could be re-recorded before the next copy. */
         if (gate) after_.pop_back();

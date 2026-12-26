@@ -5,6 +5,7 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#include "runtime/helper.h"
 #include <dlfcn.h>
 #include "rad_internal.h"
 /* The expert-split grammar and the routed-expert kernels' contract on a per-rank count
@@ -50,6 +51,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -2411,6 +2413,10 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
 }
 
 int Engine::plan() {
+    /* Expert helpers: which cards, and how many whole experts they take (the planner's band).
+     * Before the budget: a band the ranks keep no copy of takes no host room (E-01h). */
+    RAD_TRY(resolve_helpers());
+
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -2633,7 +2639,7 @@ int Engine::plan() {
          * the host pool stream from the container a layer at a time, so VRAM needs at most the
          * file stager's two layer buffers (file_stage_vram), not every spilling expert. */
         for (size_t i = 0; i < facts.size(); ++i) {
-            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
+            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20) + helper_relief(wfs[i]);
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
             const int64_t eff_room = std::max<int64_t>(room, 0);
@@ -2791,7 +2797,7 @@ int Engine::plan() {
                 const int64_t add = align_up(draft_max, MiB) / MiB;
                 cfg_.host_pool_mib += add;
                 for (size_t i = 0; i < facts.size(); ++i) {
-                    int64_t room = cfg_.host_pool_mib * MiB;
+                    int64_t room = cfg_.host_pool_mib * MiB + helper_relief(wfs[i]);
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
                     const int64_t eff_room =
@@ -3172,6 +3178,16 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.helper_bytes = helper_room_;
+        in.helper_max = helper_max_;
+        in.helper_keep = helper_room_ > 0 ? helper_keep_ : -1;
+        in.n_trunk_layers = (int32_t)meta_.n_layers;
+        if (helper_room_ > 0 && file_)
+            for (int32_t l = 0; l < (int32_t)meta_.n_layers; ++l) {
+                const RadFile::ExpertGroup* g = file_->group_for_layer(l);
+                in.helper_expert_bytes.push_back(
+                    g ? align_up((int64_t)g->unit_bytes, RAD_ALIGN_UNIT) : 0);
+            }
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -3773,6 +3789,9 @@ int Engine::start() {
                 r->xp_pool_epoch = r->mover.pool_ranges_epoch();
             }
         }
+    /* Expert helpers (E-01): after placement, before any pass is recorded, so recorded passes
+     * carry the link's calls as host steps. */
+    RAD_TRY(open_helpers());
     /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
      * --deterministic, since its sums run in another order than the card's and which experts it
      * takes follows the residency. */
@@ -4248,3 +4267,567 @@ int Engine::build_vocab_view() {
 
 
 }  /* namespace rad */
+
+#ifndef RAD_LOADER_INTERNALS_TEST
+namespace rad {
+
+/* --expert-helpers: resolve each entry to a card, check it, open its link and attach the link to
+ * its paired rank (E-01 D4: helper h with rank h mod tp). Strict, as E-01 D11 has it for a list: a
+ * card that is missing, a rank, or not gfx11 stops startup and says which. A list may name one card
+ * twice, a test of K = 2's second pairing on a machine with one helper card. */
+int Engine::resolve_helpers() {
+    helper_cards_.clear();
+    if (cfg_.expert_helpers.empty()) return RAD_OK;
+    const int nd = rad_dev_count();
+    std::vector<int> cards;
+    for (size_t at = 0; at <= cfg_.expert_helpers.size();) {
+        size_t end = cfg_.expert_helpers.find(',', at);
+        if (end == std::string::npos) end = cfg_.expert_helpers.size();
+        std::string e = cfg_.expert_helpers.substr(at, end - at);
+        at = end + 1;
+        while (!e.empty() && std::isspace((unsigned char)e.front())) e.erase(e.begin());
+        while (!e.empty() && std::isspace((unsigned char)e.back())) e.pop_back();
+        if (e.empty()) continue;
+        int dev = -1;
+        if (std::strspn(e.c_str(), "0123456789") == e.size()) {
+            dev = std::atoi(e.c_str());
+        } else {
+            std::string want = e;
+            for (char& ch : want) ch = (char)std::tolower((unsigned char)ch);
+            if (want.size() == 7) want = "0000:" + want;   /* "13:00.0" */
+            for (int d = 0; d < nd && dev < 0; ++d) {
+                std::string a = dev_pci_address(d);
+                for (char& ch : a) ch = (char)std::tolower((unsigned char)ch);
+                if (a == want) dev = d;
+            }
+        }
+        if (dev < 0 || dev >= nd) {
+            RAD_ERR("--expert-helpers: no card '%s' (%d device(s) visible)", e.c_str(), nd);
+            return RAD_E_INVAL;
+        }
+        for (const auto& r : ranks_)
+            if (r->device == dev) {
+                RAD_ERR("--expert-helpers: card '%s' (device %d) is rank %d's", e.c_str(), dev, r->index);
+                return RAD_E_INVAL;
+            }
+        RadDeviceProps p{};
+        if (rad_dev_props(dev, &p) < 0 || std::strncmp(p.arch, "gfx11", 5) != 0) {
+            RAD_ERR("--expert-helpers: card '%s' (device %d, %s) is not gfx11; a helper runs libhalo's rows",
+                    e.c_str(), dev, p.arch);
+            return RAD_E_INVAL;
+        }
+        cards.push_back(dev);
+    }
+    if (cards.empty()) return RAD_OK;
+    /* Hy4's pipelined prefill (RADIANCE_HY4_PIPE, P-17's RADIANCE_HY4_PIPE_ATTN with it) issues a
+     * piece on lane 1, which no helper link serves: one queue makes a link's handshakes (E-01 D9),
+     * and a lane-1 pass on a layer the ranks keep no copy of fails its step (E-01h). Refused here,
+     * at startup, rather than as failed prefills. */
+    if (const char* pipe = std::getenv("RADIANCE_HY4_PIPE"); pipe && *pipe && std::strcmp(pipe, "0") != 0) {
+        RAD_ERR("--expert-helpers: RADIANCE_HY4_PIPE=%s runs prefill pieces on a second lane the "
+                "helper link does not serve; unset it (or set 0), or drop --expert-helpers", pipe);
+        return RAD_E_INVAL;
+    }
+    if ((int)cards.size() > cfg_.tp) {
+        RAD_ERR("--expert-helpers: %zu helpers for %d rank(s); one rank pairs with one helper in this "
+                "version", cards.size(), cfg_.tp);
+        return RAD_E_INVAL;
+    }
+    helper_cards_ = cards;
+    /* The band's room: each distinct card's VRAM less kHelperReserve for its context, code, link
+     * boxes and the E-01d arena (E-01 §2, §3.3). RADIANCE_HELPER_EXPERTS caps the count (tests). */
+    constexpr int64_t kHelperReserve = (int64_t)1536 << 20;
+    std::vector<int> seen;
+    helper_room_ = 0;
+    for (int d : cards) {
+        if (std::find(seen.begin(), seen.end(), d) != seen.end()) continue;
+        seen.push_back(d);
+        RadDeviceProps p{};
+        (void)rad_dev_props(d, &p);
+        helper_room_ += std::max<int64_t>(0, (int64_t)p.vram_bytes - kHelperReserve);
+    }
+    helper_max_ = -1;
+    if (const char* v = std::getenv("RADIANCE_HELPER_EXPERTS"); v && *v) helper_max_ = std::atoll(v);
+    /* E-01h: the ranks keep no pooled copy of the band, only where every pass that can route to it
+     * is one the helper serves: the tall link on (prefill not off, not the timing bound, not the
+     * stand-in), the whole band its share, and no step taller than its rows. The startup stops if
+     * the tall link then fails to come up (open_helpers). RADIANCE_HELPER_HOST_KEEP=N keeps the
+     * copies of the band's first N units in rank order (its hottest), =all every one. */
+    helper_keep_ = 0;
+    helper_keep_why_.clear();
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    const char* sv = std::getenv("RADIANCE_HELPER_TALL_SHARE");
+    const char* st = std::getenv("RADIANCE_HELPER_STANDIN");
+    const char* kv = std::getenv("RADIANCE_HELPER_HOST_KEEP");
+    if (pv && (!std::strcmp(pv, "0") || !std::strcmp(pv, "drop")))
+        helper_keep_why_ = fmt("RADIANCE_HELPER_PREFILL=%s: the ranks compute the band on prefill", pv);
+    else if (sv && *sv && std::atof(sv) < 1.0)
+        helper_keep_why_ = fmt("RADIANCE_HELPER_TALL_SHARE=%s: the ranks compute part of the band on prefill", sv);
+    else if (st && *st && std::strcmp(st, "0"))
+        helper_keep_why_ = "RADIANCE_HELPER_STANDIN: the helper computes nothing";
+    else if (cfg_.max_tok > kHelperTallRows)
+        helper_keep_why_ = fmt("--max-num-batched-tokens %lld is over the prefill link's %d rows",
+                               (long long)cfg_.max_tok, kHelperTallRows);
+    else if (kv && !std::strcmp(kv, "all"))
+        helper_keep_why_ = "RADIANCE_HELPER_HOST_KEEP=all";
+    if (!helper_keep_why_.empty()) helper_keep_ = -1;
+    else if (kv && *kv) helper_keep_ = std::max<int64_t>(0, std::atoll(kv));
+    /* What the band leaves the host pool, a rank: its experts past the kept ones (helper_relief,
+     * at a rank's slot). The VRAM split's expert floor (what the pool cannot hold) counts it as
+     * room, so dropping the copies frees host memory, not the KV cache's VRAM. */
+    helper_relief_ = 0;
+    if (helper_keep_ >= 0 && helper_room_ > 0 && file_) {
+        int64_t lo = 0, hi = 0;
+        for (int32_t l = 0; l < (int32_t)meta_.n_layers; ++l) {
+            const RadFile::ExpertGroup* g = file_->group_for_layer(l);
+            if (!g || g->unit_bytes == 0) continue;
+            const int64_t w = align_up((int64_t)g->unit_bytes, RAD_ALIGN_UNIT);
+            lo = lo ? std::min(lo, w) : w;
+            hi = std::max(hi, w);
+        }
+        if (hi > 0) {
+            int64_t n = helper_room_ / hi;
+            if (helper_max_ >= 0) n = std::min(n, helper_max_);
+            n -= std::min(n, helper_keep_);
+            helper_relief_ = n;
+            helper_share_ = lo / std::max(cfg_.tp, 1);
+            RAD_INFO("expert helpers: the VRAM split counts the host pool %lld band experts with no "
+                     "copy on the ranks will not take (E-01h)", (long long)n);
+        }
+    }
+    return RAD_OK;
+}
+
+/* The host pool a rank's helper-only band leaves (resolve_helpers): its count at the smaller of a
+ * rank's share of the smallest whole expert and the rank's largest expert slot. A rank's pooled
+ * slot can be under its share (planes a shard does not split), so the share alone overstates it
+ * and the pool comes up short. */
+int64_t Engine::helper_relief(const WeightFootprint& wf) const {
+    if (helper_relief_ <= 0) return 0;
+    const int64_t slot = wf.expert_unit_max > 0 ? std::min(helper_share_, wf.expert_unit_max) : helper_share_;
+    return helper_relief_ * slot;
+}
+
+int Engine::open_helpers() {
+    if (helper_cards_.empty()) return RAD_OK;
+    const std::vector<int>& cards = helper_cards_;
+    /* The band, its masks and its experts on the helper (with the ops that read them) before any
+     * link starts issuing. */
+    RAD_TRY(build_helper_band());
+    auto env_on = [](const char* k) {
+        const char* v = std::getenv(k);
+        return v && *v && std::strcmp(v, "0") != 0;
+    };
+    for (size_t h = 0; h < cards.size(); ++h) {
+        Rank& r = *ranks_[h % ranks_.size()];
+        HelperLink::Opts o;
+        o.helper_dev = cards[h];
+        o.rank_dev = r.device;
+        o.rank = r.index;
+        o.index = (int)h;
+        o.check = env_on("RADIANCE_HELPER_CHECK");
+        o.stress = env_on("RADIANCE_HELPER_STRESS");
+        o.probe = env_on("RADIANCE_HELPER_PROBE");
+        o.timing = env_on("RADIANCE_HELPER_TIMING") || o.probe;
+        /* On unless RADIANCE_HELPER_KEEPALIVE=0: with the link left to sleep, K = 1 cost c4/c8 up to
+         * ~10 % a step; kept awake, all of c1-c8 and 5 x 100K within +3 % of K = 0 (E-01a). */
+        o.keepalive = true;
+        if (const char* v = std::getenv("RADIANCE_HELPER_KEEPALIVE"); v && !std::strcmp(v, "0")) o.keepalive = false;
+        /* Off unless RADIANCE_HELPER_SIDE=1: a fifth compute queue on the rank card oversubscribes its
+         * four slots, and on about half of starts the copy-out's queue was the one left unmapped:
+         * every handshake went out ~300 us late, c1-c8 ~25 % slower. On the rank's queue: 12/12
+         * starts fast, no cost (D-21). */
+        o.side = env_on("RADIANCE_HELPER_SIDE");
+        o.ops = helper_ops_ && helper_ops_->ready() ? helper_ops_.get() : nullptr;
+        auto link = std::make_unique<HelperLink>();
+        if (const int rc = link->open(o); rc < 0) {
+            RAD_ERR("--expert-helpers: helper %zu (device %d) could not be brought up", h, cards[h]);
+            return rc;
+        }
+        r.ctx.helper_attach(link.get());
+        helpers_.push_back(std::move(link));
+        /* E-01f: the tall link beside it, for prefill passes (helper.h), on its own chain. */
+        if (helper_ops_tall_ && helper_ops_tall_->ready()) {
+            HelperLink::Opts t = o;
+            t.max_rows = kHelperTallRows;
+            t.in_row_max = kHelperTallInRow;
+            t.out_row_max = kHelperTallOutRow;
+            t.keepalive = false;   /* the decode link's keeps the card's link awake */
+            t.probe = false;
+            t.ops = helper_ops_tall_.get();
+            auto tl = std::make_unique<HelperLink>();
+            if (const int rc = tl->open(t); rc < 0) {
+                RAD_ERR("--expert-helpers: helper %zu's prefill link could not be brought up", h);
+                return rc;
+            }
+            r.ctx.helper_attach_tall(tl.get());
+            helpers_.push_back(std::move(tl));
+            tall_links_ = true;
+        }
+    }
+    (void)rad_dev_set(ranks_[0]->device);
+    /* Prefill passes drop the band on every rank, and the prefill stager leaves the dropped units
+     * on the host: with the tall link the helper computes them; with RADIANCE_HELPER_PREFILL=drop
+     * nothing does (a timing bound). */
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    const bool drop = pv && !std::strcmp(pv, "drop");
+    if ((tall_links_ || drop) && helper_band_units_ > 0) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            Rank& r = *ranks_[ri];
+            r.ctx.helper_tall(drop ? 1 : 2, kHelperTallRows);
+            if (ri < hband_bits_.size()) r.stager.set_skip(drop ? &hmask_now_ : &hmask_tall_, hband_bits_[ri]);
+        }
+        if (drop)
+            RAD_WARN("expert helpers: RADIANCE_HELPER_PREFILL=drop: prefill passes drop the band and "
+                     "nothing computes it (a timing bound; the output is wrong)");
+        else
+            decide("expert helpers on prefill", fmt("passes of up to %d rows on lane 0; %lld of the band's experts "
+                                                    "(its coldest by the container's profile)", kHelperTallRows,
+                                                    (long long)std::accumulate(tall_bits_.begin(), tall_bits_.end(), 0LL,
+                                                        [](long long a, uint32_t w) { return a + __builtin_popcount(w); })),
+                   "the band's experts on prefill passes go to the helper's second link, and the prefill "
+                   "stager leaves them on the host (E-01f)");
+    }
+    hband_bits_.clear();
+
+    /* E-01h: the layers whose band has units with no copy on the ranks, on every rank (the plans
+     * agree, R4); a pass on one the helper does not serve fails its step (Ctx::helper_mask_or_fail).
+     * Only the tall link makes prefill such a pass, so without it the start stops here. */
+    const Plan& p0 = ranks_[0]->plan;
+    if (p0.helper_only_units > 0) {
+        if (!tall_links_) {
+            RAD_ERR("--expert-helpers: the ranks keep no copy of %lld of the band's experts, and the "
+                    "helper's prefill link is not up to compute them on prefill; "
+                    "RADIANCE_HELPER_HOST_KEEP=all keeps the copies", (long long)p0.helper_only_units);
+            return RAD_E_STATE;
+        }
+        for (auto& rp : ranks_) {
+            std::vector<uint8_t> alone((size_t)meta_.n_layers, 0);
+            for (const MoveUnit& mu : rp->plan.units)
+                if (mu.helper_only && mu.layer >= 0 && mu.layer < (int32_t)alone.size())
+                    alone[(size_t)mu.layer] = 1;
+            rp->ctx.helper_alone(std::move(alone));
+        }
+        int64_t bytes = 0;
+        for (auto& rp : ranks_) bytes += rp->plan.helper_only_bytes;
+        decide("expert helpers' host copies",
+               fmt("none of %lld of the band's experts: %s of pinned host pool not taken (summed over ranks)",
+                   (long long)p0.helper_only_units, humanb(bytes).c_str()),
+               helper_keep_ > 0 ? fmt("the band's first %lld (its hottest) keep theirs "
+                                      "(RADIANCE_HELPER_HOST_KEEP); the rest are the helper's alone, "
+                                      "never promoted to the ranks (E-01h)", (long long)helper_keep_)
+                                : std::string("the helper alone holds and computes them; they are never "
+                                              "promoted to the ranks (E-01h)"));
+    } else if (helper_band_units_ > 0) {
+        decide("expert helpers' host copies", "kept for the whole band",
+               helper_keep_why_.empty() ? std::string("RADIANCE_HELPER_HOST_KEEP covers it")
+                                        : helper_keep_why_);
+    }
+    return RAD_OK;
+}
+
+/* The band as drop masks. Every rank's plan carved its own band from the same rank order; the
+ * masks are only right if the bands name the same experts (R4), so a disagreement stops startup.
+ * A unit's `expert` is its place in the sort, so the model's expert comes from the container entry
+ * of its weights, as --expert-stats maps it. */
+int Engine::build_helper_band() {
+    const int n_layer = (int)meta_.n_layers, n_expert = (int)meta_.n_expert;
+    const int words = (n_expert + 31) / 32;
+    if (n_layer <= 0 || n_expert <= 0 || !file_) return RAD_OK;
+    std::vector<std::vector<uint32_t>> band(ranks_.size(),
+                                            std::vector<uint32_t>((size_t)n_layer * words, 0u));
+    std::vector<int64_t> count(ranks_.size(), 0);
+    band_units_.clear();
+    std::vector<std::vector<int32_t>> unit_at(ranks_.size(),
+                                              std::vector<int32_t>((size_t)n_layer * n_expert, -1));
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const Rank& r = *ranks_[ri];
+        std::vector<int32_t>& bu_index = unit_at[ri];
+        for (const MoveUnit& mu : r.plan.units) {
+            if (!mu.helper) continue;
+            int32_t e = -1;
+            for (rad_weight w : mu.weights) {
+                const RadFileEntry* fe = file_->find(r.program.weights[w].source);
+                if (fe && fe->layer == mu.layer && fe->expert >= 0) { e = fe->expert; break; }
+            }
+            if (e < 0 || e >= n_expert || mu.layer < 0 || mu.layer >= n_layer) {
+                RAD_ERR("--expert-helpers: rank %d's band unit (layer %d, place %d) names no model "
+                        "expert in the container", r.index, (int)mu.layer, (int)mu.expert);
+                return RAD_E_INVAL;
+            }
+            band[ri][(size_t)mu.layer * words + (size_t)(e / 32)] |= 1u << (e % 32);
+            ++count[ri];
+            if (ri == 0) band_units_.push_back({ mu.layer, e, std::vector<int32_t>(ranks_.size(), -1) });
+            bu_index[(size_t)mu.layer * n_expert + e] = (int32_t)(&mu - r.plan.units.data());
+        }
+    }
+    for (size_t ri = 1; ri < ranks_.size(); ++ri)
+        if (band[ri] != band[0]) {
+            RAD_ERR("--expert-helpers: rank %d's band (%lld experts) differs from rank 0's (%lld): the "
+                    "ranks' plans ranked or budgeted differently, and masks that disagree would drop "
+                    "or double an expert", ranks_[ri]->index, (long long)count[ri], (long long)count[0]);
+            return RAD_E_STATE;
+        }
+    helper_band_units_ = count[0];
+    /* A band unit's residency saves the helper's compute, not a host read: it credits an eighth of
+     * a slot's heat, so it fills slab slots nothing hotter wants and leaves first under pressure. */
+    float bw = 0.125f;
+    if (const char* v = std::getenv("RADIANCE_HELPER_HEAT"); v && *v) bw = (float)std::atof(v);
+    for (HelperBandUnit& bu : band_units_)
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            bu.unit[ri] = unit_at[ri][(size_t)bu.layer * n_expert + bu.expert];
+            if (bu.unit[ri] >= 0) ranks_[ri]->heat.set_credit_weight(bu.unit[ri], bw);
+        }
+    hmask_words_ = words;
+    hmask_now_ = band[0];
+    /* E-01f: the share of each layer's band the helper takes on prefill passes, its coldest by the
+     * container's (prefill-heavy) profile: a pooled expert costs the ranks its staging whatever its
+     * rows, and the helper least where it has few rows (its GEMM decodes an expert's weights once a
+     * 64-row run). RADIANCE_HELPER_TALL_SHARE, 1 by default: all of it. */
+    double share = 1.0;
+    if (const char* v = std::getenv("RADIANCE_HELPER_TALL_SHARE"); v && *v) share = std::atof(v);
+    share = std::min(1.0, std::max(0.0, share));
+    tall_bits_.assign(band[0].size(), 0u);
+    {
+        std::vector<std::vector<std::pair<float, int>>> by_layer((size_t)n_layer);
+        for (const HelperBandUnit& bu : band_units_) {
+            const int32_t u = unit_at[0][(size_t)bu.layer * n_expert + bu.expert];
+            by_layer[(size_t)bu.layer].push_back({ u >= 0 ? ranks_[0]->plan.units[(size_t)u].profile_share : 0.0f,
+                                                   bu.expert });
+        }
+        for (int l = 0; l < n_layer; ++l) {
+            auto& v = by_layer[(size_t)l];
+            std::sort(v.begin(), v.end());
+            const size_t take = (size_t)(share * (double)v.size() + 0.5);
+            for (size_t i = 0; i < take && i < v.size(); ++i)
+                tall_bits_[(size_t)l * words + (size_t)(v[i].second / 32)] |= 1u << (v[i].second % 32);
+        }
+    }
+    hmask_tall_.resize(band[0].size());
+    for (size_t i = 0; i < band[0].size(); ++i) hmask_tall_[i] = band[0][i] & tall_bits_[i];
+    /* Each rank's band units as bits of the mask, for the prefill stager's skip (E-01f). */
+    hband_bits_.assign(ranks_.size(), {});
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        std::vector<int32_t>& bit = hband_bits_[ri];
+        bit.assign(ranks_[ri]->plan.units.size(), -1);
+        for (int l = 0; l < n_layer; ++l)
+            for (int e = 0; e < n_expert; ++e) {
+                const int32_t u = unit_at[ri][(size_t)l * n_expert + e];
+                if (u >= 0) bit[(size_t)u] = l * words * 32 + e;
+            }
+    }
+    hmask_dropped_ = count[0];
+    int lo = INT32_MAX, hi = 0;
+    for (int l = 0; l < n_layer; ++l) {
+        int n = 0;
+        for (int w = 0; w < words; ++w) n += __builtin_popcount(band[0][(size_t)l * words + w]);
+        lo = std::min(lo, n); hi = std::max(hi, n);
+    }
+    decide("expert helpers",
+           fmt("%zu helper(s), band of %lld experts (%lld-%lld a layer), %s of room",
+               helper_cards_.size(), (long long)count[0], (long long)lo, (long long)hi,
+               humanb(helper_room_).c_str()),
+           "the pooled experts ranked right after the ranks' static residents; the ranks drop them "
+           "on the passes the links serve (lane 0: decode, and prefill through the helper)");
+    if (count[0] == 0) return RAD_OK;
+    /* Two masks a rank, one buffer: the band (decode's), then its prefill share (E-01f). */
+    const int64_t bytes = 2 * (int64_t)n_layer * words * 4;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        RAD_TRY(rad_dev_set(r.device));
+        void* d = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+        if (!d) {
+            RAD_ERR("--expert-helpers: %lld bytes of band masks on rank %d's card failed: %s",
+                    (long long)bytes, r.index, rad_dev_last_error());
+            return RAD_E_NOMEM;
+        }
+        helper_masks_.push_back(d);
+        hmask_pin_.push_back(rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED));
+        RadEvent ev = nullptr;
+        (void)rad_event_create(&ev);
+        hmask_ev_.push_back(ev);
+        /* Through the engine's own copy path: its device memory is not HIP's to copy into. */
+        void* pin = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+        RadStream st = nullptr;
+        int rc = pin && rad_stream_create(&st, 0) == RAD_OK ? RAD_OK : RAD_E_NOMEM;
+        if (rc == RAD_OK) {
+            std::memcpy(pin, band[0].data(), (size_t)bytes / 2);
+            std::memcpy((uint8_t*)pin + bytes / 2, hmask_tall_.data(), (size_t)bytes / 2);
+            rc = rad_memcpy_async(d, pin, bytes, st);
+            if (rc == RAD_OK) rc = rad_stream_sync(st);
+        }
+        if (st) rad_stream_destroy(st);
+        if (pin) rad_dev_free(pin, RAD_MEM_HOST_PINNED);
+        if (rc < 0) {
+            RAD_ERR("--expert-helpers: the band masks' upload to rank %d failed: %s", r.index,
+                    rad_dev_last_error());
+            return rc;
+        }
+        r.ctx.helper_band((const uint32_t*)d, n_layer, words);
+    }
+    if (const char* v = std::getenv("RADIANCE_HELPER_UPLOAD"); v && !std::strcmp(v, "0")) return RAD_OK;
+    return upload_helper_band(band[0], words);
+}
+
+/* Read every band expert from the container (in file order, dropping the pages behind the read, as
+ * the load does) through a pinned buffer onto the helper card. One card holds the whole band in
+ * this version; splitting it between two helpers is E-01e. */
+int Engine::upload_helper_band(const std::vector<uint32_t>& band, int words) {
+    const int n_layer = (int)meta_.n_layers, n_expert = (int)meta_.n_expert;
+    for (int d : helper_cards_)
+        if (d != helper_cards_[0]) {
+            RAD_ERR("--expert-helpers: the band on two cards is E-01e's; list one card (twice to test "
+                    "two links)");
+            return RAD_E_UNSUPPORTED;
+        }
+    struct Item { int64_t off, bytes; int layer, expert; };
+    std::vector<Item> items;
+    for (int l = 0; l < n_layer; ++l)
+        for (int e = 0; e < n_expert; ++e) {
+            if (!((band[(size_t)l * words + (size_t)(e / 32)] >> (e % 32)) & 1u)) continue;
+            const RadFile::ExpertGroup* g = file_->group_for_layer(l);
+            if (!g || g->unit_bytes == 0) {
+                RAD_ERR("--expert-helpers: layer %d's experts are not one grouped range in the "
+                        "container, so the helper cannot read them whole", l);
+                return RAD_E_INVAL;
+            }
+            items.push_back({ (int64_t)(g->base + (uint64_t)e * g->stride), (int64_t)g->unit_bytes, l, e });
+        }
+    if (items.empty()) return RAD_OK;
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.off < b.off; });
+    /* The ops: libhalo's rows, and the geometry from the container (gate_up [2F, n_embd]). */
+    const RadFile::ExpertGroup* g0 = file_->group_for_layer(items[0].layer);
+    const RadFileEntry& gu0 = file_->expert_entry(*g0, items[0].expert, 0);
+    HelperGeom geo;
+    geo.n_layer = n_layer;
+    geo.n_expert = n_expert;
+    geo.n_embd = (int)gu0.shape[1];
+    geo.ff = (int)(gu0.shape[0] / 2);
+    geo.top_k = (int)meta_.n_expert_used;
+    if (!file_->get_f("swiglu_limit", &geo.limit)) {
+        const char* v = file_->get_s("swiglu_limit", nullptr);
+        geo.limit = v ? std::atof(v) : 0.0;
+    }
+    helper_ops_ = std::make_unique<HelperOps>();
+    RAD_TRY(helper_ops_->open(rad_home_file(cfg_.radiance_home, "kernels/libhalo.so"), geo));
+    int64_t eb[4] = {};
+    RAD_TRY(helper_ops_->expert_bytes(*file_, items[0].layer, items[0].expert, eb));
+    int64_t per = 0;
+    for (int64_t b : eb) per += align_up(b, RAD_ALIGN_UNIT);
+    const int64_t total = per * (int64_t)items.size();
+    const uint64_t t0 = rad_mono_ns();
+    const int dev = helper_cards_[0];
+    RAD_TRY(rad_dev_set(dev));
+    helper_slab_ = rad_dev_alloc(total, RAD_MEM_DEVICE);
+    if (!helper_slab_) {
+        RAD_ERR("--expert-helpers: %s for %zu relaid experts on the helper (device %d) failed: %s; "
+                "RADIANCE_HELPER_EXPERTS lowers the band", humanb(total).c_str(), items.size(), dev,
+                rad_dev_last_error());
+        return RAD_E_NOMEM;
+    }
+    helper_slab_bytes_ = total;
+    std::vector<std::vector<std::array<void*, 4>>> ptr(
+        (size_t)n_layer, std::vector<std::array<void*, 4>>((size_t)n_expert, std::array<void*, 4>{}));
+    /* Relaid on the host by the rows' own hooks, a batch at a time into one of two pinned buffers,
+     * whose copy crosses the link while the next batch is relaid. */
+    const int64_t per_batch = std::max<int64_t>(1, ((int64_t)64 << 20) / per);
+    void* stage[2] = { rad_dev_alloc(per_batch * per, RAD_MEM_HOST_PINNED),
+                       rad_dev_alloc(per_batch * per, RAD_MEM_HOST_PINNED) };
+    RadStream st = nullptr;
+    int rc = stage[0] && stage[1] && rad_stream_create(&st, 0) == RAD_OK ? RAD_OK : RAD_E_NOMEM;
+    /* Every expert relays out to the same four sizes, so expert k of a batch sits at k * per. The
+     * hooks are pure host code; the batch's experts are relaid on several threads. */
+    const int nthr = std::max(1, std::min(12, (int)std::thread::hardware_concurrency()));
+    int64_t at = 0;
+    for (size_t i = 0, b = 0; i < items.size() && rc == RAD_OK; b ^= 1) {
+        uint8_t* buf = (uint8_t*)stage[b];
+        const size_t j = std::min(items.size(), i + (size_t)per_batch);
+        std::atomic<size_t> next{i};
+        std::atomic<int> bad{RAD_OK};
+        auto work = [&]() {
+            HelperExpertBufs bufs;
+            std::vector<uint8_t> raw;
+            for (size_t k; (k = next.fetch_add(1)) < j && bad.load() == RAD_OK;) {
+                /* Read, not the mapping: mapped pages cannot be dropped, and 22 GiB of them beside
+                 * the pinned pools pushed the host into swap and the cards' queues into eviction. */
+                raw.resize((size_t)items[k].bytes);
+                int r = file_->read_at(raw.data(), items[k].bytes, items[k].off);
+                if (r == RAD_OK)
+                    r = helper_ops_->relayout(*file_, items[k].layer, items[k].expert, raw.data(),
+                                              (uint64_t)items[k].off, (uint64_t)items[k].bytes, &bufs);
+                if (r != RAD_OK) {
+                    RAD_ERR("--expert-helpers: relaying out layer %d expert %d failed (%s)", items[k].layer,
+                            items[k].expert, rad_strerror(r));
+                    bad.store(r);
+                    break;
+                }
+                int64_t o = (int64_t)(k - i) * per;
+                for (int q = 0; q < 4; ++q) {
+                    if ((int64_t)bufs.b[q].size() != eb[q]) { bad.store(RAD_E_SHAPE); break; }
+                    std::memcpy(buf + o, bufs.b[q].data(), bufs.b[q].size());
+                    o += align_up(eb[q], RAD_ALIGN_UNIT);
+                }
+            }
+        };
+        std::vector<std::thread> th;
+        for (int t = 1; t < nthr; ++t) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+        rc = bad.load();
+        if (rc != RAD_OK) break;
+        for (size_t k = i; k < j; ++k) file_->drop_range(items[k].off, items[k].bytes);
+        const int64_t fill = (int64_t)(j - i) * per;
+        rc = rad_stream_sync(st);   /* the other buffer's copy, queued last round */
+        if (rc == RAD_OK) rc = rad_memcpy_async((uint8_t*)helper_slab_ + at, buf, fill, st);
+        for (size_t k = i; k < j && rc == RAD_OK; ++k) {
+            uint8_t* base = (uint8_t*)helper_slab_ + at + (int64_t)(k - i) * per;
+            auto& p = ptr[(size_t)items[k].layer][(size_t)items[k].expert];
+            int64_t o = 0;
+            for (int q = 0; q < 4; ++q) { p[q] = base + o; o += align_up(eb[q], RAD_ALIGN_UNIT); }
+        }
+        at += fill;
+        i = j;
+    }
+    if (st) {
+        if (rc == RAD_OK) rc = rad_stream_sync(st);
+        rad_stream_destroy(st);
+    }
+    for (void* p : stage) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    if (rc < 0) {
+        RAD_ERR("--expert-helpers: putting the band on the helper failed (%s)", rad_strerror(rc));
+        return rc;
+    }
+    const double s = (double)(rad_mono_ns() - t0) / 1e9;
+    decide("expert helper band", fmt("%zu whole experts, relaid for libhalo, %s on device %d, in %.1f s",
+                                     items.size(), humanb(total).c_str(), dev, s),
+           fmt("n_embd %d, ff %d, top_k %d, SwiGLU limit %g", geo.n_embd, geo.ff, geo.top_k, geo.limit));
+    if (const char* v = std::getenv("RADIANCE_HELPER_STANDIN"); v && *v && std::strcmp(v, "0")) return RAD_OK;
+    rc = helper_ops_->build(dev, ptr);
+    if (rc < 0) {
+        RAD_ERR("--expert-helpers: the helper's ops could not be set up (%s)", rad_strerror(rc));
+        return rc;
+    }
+    /* E-01f: a second chain on the same band, at prefill's rows, for the tall link. On by default;
+     * RADIANCE_HELPER_PREFILL=0 serves decode only, =drop is the timing bound (open_helpers).
+     * Without room for its buffers the helper serves decode only. */
+    const char* pv = std::getenv("RADIANCE_HELPER_PREFILL");
+    if (!pv || !*pv || (std::strcmp(pv, "0") && std::strcmp(pv, "drop"))) {
+        HelperGeom tg = geo;
+        tg.rows = kHelperTallRows;
+        tg.in_row_max = kHelperTallInRow;
+        helper_ops_tall_ = std::make_unique<HelperOps>();
+        int trc = helper_ops_tall_->open(rad_home_file(cfg_.radiance_home, "kernels/libhalo.so"), tg);
+        int64_t tb[4] = {};
+        if (trc >= 0) trc = helper_ops_tall_->expert_bytes(*file_, items[0].layer, items[0].expert, tb);
+        if (trc >= 0) trc = helper_ops_tall_->build(dev, ptr);
+        if (trc < 0) {
+            RAD_WARN("--expert-helpers: the helper's prefill chain (%d rows) could not be set up (%s); it "
+                     "serves decode only", kHelperTallRows, rad_strerror(trc));
+            helper_ops_tall_.reset();
+        }
+    }
+    return RAD_OK;
+}
+
+}  /* namespace rad */
+#endif /* !RAD_LOADER_INTERNALS_TEST */

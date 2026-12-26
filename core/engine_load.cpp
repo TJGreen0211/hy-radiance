@@ -1717,7 +1717,7 @@ static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const P
 int Engine::load_weights() {
     int64_t total = 0, n_loaded = 0, n_missing = 0;
     /* Counted apart from `n_loaded`: mapped weights are published in place, not loaded. */
-    int64_t n_mapped = 0, mapped_bytes = 0;
+    int64_t n_mapped = 0, mapped_bytes = 0, n_alone = 0;
     /* Of the container's own bytes, what the mapped tier reads: left in the page cache. */
     int64_t mapped_kept = 0;
     /* --weight-sidecar: weights a sidecar's entry stands in for (also in n_loaded / total). */
@@ -1965,6 +1965,14 @@ int Engine::load_weights() {
             }
 
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
+            /* E-01h: a band unit the helper alone holds has no bytes on this rank; its table
+             * entry is the mover's zeroed region, which nothing is copied into. */
+            if (const int32_t pu = r->plan.weight[i].unit;
+                pu >= 0 && (size_t)pu < r->plan.units.size() && r->plan.units[(size_t)pu].helper_only) {
+                w.ptr = slot ? slot->ptr : nullptr;
+                ++n_alone;
+                continue;
+            }
             if (!slot || !slot->ptr) {
                 /* A file-tier unit has no address until the mover stages it (spec §5.4). */
                 if (w.tier == Tier::SSD) continue;
@@ -2118,6 +2126,9 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
+    if (n_alone)
+        RAD_INFO("load: %lld weight(s) (summed over ranks) not read: the expert helper's band, "
+                 "which the ranks keep no copy of (E-01h)", (long long)n_alone);
     if (side_)
         RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s instead of the container "
                  "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),

@@ -147,6 +147,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     rank_as_.assign(np, 0u);
     routed_as_.assign(np, 0u);
     miss_bytes_.assign(np, 0);
+    credit_w_.assign(np, 1.0f);
     for (size_t u = 0; u < n; ++u) set_place((int32_t)u);
 
     /* Each slot's lowest movable unit index, for step()'s tie test. */
@@ -275,7 +276,7 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         const int32_t c = counts[j];
         const size_t q = (size_t)(lo + j);
         const float was = h[j];
-        const float x = was + (float)c * w;
+        const float x = was + (float)c * w * credit_w_[q];
         h[j] = x;
         routed += routed_as_[q] != 0;
         resident += routed_as_[q] == 2;
@@ -368,6 +369,11 @@ void HeatEngine::set_movable(int32_t unit, bool movable) {
     movable_[(size_t)unit] = movable ? 1u : 0u;
     set_place(unit);
     end_invalidate(unit);
+}
+
+void HeatEngine::set_credit_weight(int32_t unit, float w) {
+    if (unit < 0 || (size_t)unit >= pos_.size() || pos_[(size_t)unit] < 0) return;
+    if ((size_t)pos_[(size_t)unit] < credit_w_.size()) credit_w_[(size_t)pos_[(size_t)unit]] = w;
 }
 
 void HeatEngine::set_place(int32_t unit) {

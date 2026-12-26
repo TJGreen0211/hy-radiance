@@ -494,6 +494,54 @@ private:
     /* --expert-stats FILE (place/xstats.h); null without the flag. */
     std::unique_ptr<ExpertStats> xstats_;
 
+    /* Expert helpers (--expert-helpers; core/runtime/helper.h): one link per helper card, each
+     * attached to its paired rank's Ctx. Opened at bringup after placement, closed in ~Engine
+     * before the contexts. */
+    std::vector<std::unique_ptr<class HelperLink>> helpers_;
+    int open_helpers();
+    void close_helpers();
+    /* The helper cards (--expert-helpers), resolved and checked at plan(), so the planner can size
+     * the band (E-01 D7) before the links open. */
+    std::vector<int> helper_cards_;
+    int64_t helper_room_ = 0, helper_max_ = -1;
+    /* E-01h: the band's units, first in rank order, that keep their pooled copies (PlanInput::
+     * helper_keep); -1 all of them. helper_keep_why_ says why, for the startup report. */
+    int64_t helper_keep_ = -1;
+    int64_t helper_relief_ = 0, helper_share_ = 0;   /* helper-only band experts; a rank's share of one */
+    int64_t helper_relief(const WeightFootprint& wf) const;
+    std::string helper_keep_why_;
+    int resolve_helpers();
+    /* The band's drop masks (rad_helper_mask), one table on each rank's card, [n_layers][words]
+     * u32; built in open_helpers from the plans, which must agree on every rank. */
+    std::vector<void*> helper_masks_;
+    int64_t helper_band_units_ = 0;
+    /* The band's experts and their unit on each rank, and the masks' host image, its pinned
+     * staging and its upload event on each rank: the mask follows residency (a band expert
+     * resident on every rank is the ranks'), refreshed at a step boundary (prepare_release). */
+    struct HelperBandUnit { int32_t layer, expert; std::vector<int32_t> unit; };
+    std::vector<HelperBandUnit> band_units_;
+    std::vector<uint32_t> hmask_now_;
+    std::vector<uint32_t> tall_bits_;    /* E-01f: the band's share the helper takes on prefill */
+    std::vector<uint32_t> hmask_tall_;   /* hmask_now_ within tall_bits_: prefill's mask */
+    std::vector<void*> hmask_pin_;
+    std::vector<RadEvent> hmask_ev_;
+    int hmask_words_ = 0;
+    uint64_t hmask_tick_ = 0;
+    int64_t hmask_dropped_ = 0;     /* band experts the helper computes under the current mask */
+    void helper_mask_refresh();
+    int build_helper_band();
+    /* The band's whole experts on the helper card, as the container stores them (one contiguous
+     * range an expert: ExpertGroup), and each one's offset in the slab, [n_layers][n_expert], -1
+     * outside the band. E-01d's ops read them. */
+    std::unique_ptr<class HelperOps> helper_ops_;
+    std::unique_ptr<class HelperOps> helper_ops_tall_;   /* E-01f's prefill chain, on the same band */
+    bool tall_links_ = false;
+    std::vector<std::vector<int32_t>> hband_bits_;       /* bring-up only: each rank's units' mask bits */
+    void* helper_slab_ = nullptr;
+    int64_t helper_slab_bytes_ = 0;
+    std::vector<int64_t> helper_off_;
+    int upload_helper_band(const std::vector<uint32_t>& band, int words);
+
     RadModelMeta   meta_{};
     LoadedPlugins  plugins_;
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,

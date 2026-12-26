@@ -758,6 +758,11 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
             e["tiers"] = std::move(tiers);
             e["layer_units"]    = s.experts.layer_units;
             e["layer_resident"] = s.experts.layer_resident;
+            if (s.experts.helper_units > 0) {
+                e["helper_units"] = s.experts.helper_units;
+                e["helper_dropped"] = s.experts.helper_dropped;
+                e["layer_helper"] = s.experts.layer_helper;
+            }
             e["promotions"] = s.experts.promotions;
             e["demotions"]  = s.experts.demotions;
             e["distinct_promoted"] = s.experts.distinct_promoted;
