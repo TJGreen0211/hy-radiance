@@ -5,6 +5,45 @@ own work is `855f2b6b..dfly21` (the last upstream merge is 855f2b6b): 63 files, 
 outside notes/docs. Upstream changed ~276K lines since then (squashed releases, so 855f2b6b is not
 an ancestor of main).
 
+## Window 1 result (Dec 26-27 UTC): built, tested, benchmarked; production not switched
+
+Image `radiance-hy4:up213` = `radiance:2.13.0` 95e0dc565cb5 (commit 50052745): 239/239 tests.
+
+Needed before Hy4.1 u4d5 would start on 2.13 (commit 50052745):
+- Clamped SwiGLU into the 5-bit (W5NL) down: upstream refuses it; the fork's a8c3aebd (clamp
+  into bf16, then had_quant_act_fp8) ported to GateQuant (rad_linear.h) and MoeQ.
+- libr4d `had_quant_act_fp8` entry + row restored (2.13 removed them; the rotated E4M3 kernel
+  form was still there), with the fork's `moe_w4_rot` selftest (passes on R9700 and XTX).
+- mover: the helper's alone region held back from `spare_host`, which 2.13's dynamic host
+  arena otherwise takes whole (startup out of memory).
+- Risk kept open: ~770 fork commits (Nov 17-29) are not in upstream's history; upstream
+  squashes releases, so content may or may not be in 2.13. Hard gaps surface as declare
+  refusals; soft (speed) ones only in benchmarks.
+
+XTX: port's libhalo passes production's selftest in full (1,375 checks). 2.13's newer selftest
+fails some cases identically on production's libhalo (libr4d-only pins; libhalo's w4nl64a8i8h
+decode is off the host decode by <1%, long-standing, Hy4 4-bit down only).
+
+Bench (speed_ab.sh, production config, port 5002, two runs each, alternating):
+
+| | today (hy41) | 2.13 port |
+|---|---|---|
+| 1 stream | 69.7 / 72.9 | 78.3 / 77.7 |
+| 4 streams | 176.8 / 194.4 | 230.5 / 229.8 |
+| 8 streams | 261.8 / 302.7 | 308.3 / 303.2 |
+| 5 agents ~100K | 120.6 / 141.4 | 173.1 / 169.0 |
+| 5 agents + cold 40K | 96.7 / 103.8 | 118.4 / 121.6 |
+| cold 40K TTFT | 23.1 / 21.1 s | 14.8 / 14.9 s |
+| KV a card | 1,123,596 | 1,114,976 (floor 1,114,120) |
+
+KL vs bf16 (kld-val-bf16, 1 seq, 16K chunks, span 8, pool 47616): 2.2.0 0.1746 / 91.32% / PPL
+x1.0084; 2.13 0.1813 / 91.19% / x1.0183; 2.13 + helper 0.1802 / 91.28% / x1.0179.
+
+Retain across restart (separate empty dir): retained 14,396-token prompt 14,384 cached after a
+restart (2.1 s vs 6.2 s), read from disk in 0.04 s; prefix_store_* metrics report.
+
+Switching production to this image empties production's prompt cache (key includes the image).
+
 ## Status (Dec 26, code-only pass done; nothing built or run)
 Ported, as local commits on `up213-port` (90 files, +6,809 / -180 outside notes and docs):
 
