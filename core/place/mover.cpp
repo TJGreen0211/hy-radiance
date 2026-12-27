@@ -311,8 +311,11 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
         }
         /* planned_pool already includes the actual file-tier stage slots, read windows, and zero
          * region added above; subtracting plan.file_stage_reserve again would double-count it. */
+        /* The expert helper's region (E-01h, reserved below after the arenas) is held back from
+         * the spare, or the dynamic host arena takes it all and the region has no room. */
+        const int64_t alone_hold = alone_need > 0 ? alone_need + 2 * RAD_ALIGN_UNIT : 0;
         spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
-                                              RAD_ALIGN_UNIT);
+                                              alone_hold - RAD_ALIGN_UNIT);
     }
 
     /* ---- Two-frontier opposing-ends arena per pooled expert kind ---------------------------- */

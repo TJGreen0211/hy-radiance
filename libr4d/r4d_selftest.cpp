@@ -30621,6 +30621,264 @@ static const MoeDnShape kMoeDnShapes[] = {
  * a lane owns column lane%16 and eight K elements at step*16+(lane/16)*8. Within a dword,
  * byte b holds element b low and b+4 high. The scale plane is stored as is, so its hook must answer RAD_E_UNSUPPORTED
  * ("nothing to arrange"). */
+/* Helpers moe_w4_rot needs, carried with it from the fork's production selftest. */
+static void moe_parity_tables(std::vector<RadTensor>& ts, int64_t ne, int wbits, int sbits) {
+    const RadTensor w = ts[2], s = ts[3];
+    RadTensor wo = w, so = s;
+    ts[2].shape[0] = ts[3].shape[0] = (ne + 1) / 2;
+    ts[2].stride[0] *= 2;
+    ts[3].stride[0] *= 2;
+    wo.shape[0] = so.shape[0] = ne / 2;
+    wo.stride[0] *= 2;
+    so.stride[0] *= 2;
+    wo.data = (char*)w.data + w.stride[0] * wbits / 8;
+    so.data = (char*)s.data + s.stride[0] * sbits / 8;
+    /* In front of the output, which is the last operand. */
+    ts.insert(ts.end() - 1, wo);
+    ts.insert(ts.end() - 1, so);
+}
+
+/* The same rotated grid with libquant's w4nl codebook: u4 codes indexing a sixteen-entry f32
+ * `table` plane (r4d_args.h's kW4nlTable), scale = amax / largest entry (22), nearest entry chosen,
+ * residual 1/group folded into the stored scale. */
+static Planes nl_planes(const std::vector<float>& w, int64_t N, int64_t K, int64_t group,
+                        uint32_t sdt) {
+    Planes p;
+    rad_enc_clear(&p.enc);
+    rad_enc_copy_str(p.enc.scheme, "affine");
+    char t[RAD_ENC_STR];
+    std::snprintf(t, sizeof t, "fwht%lld", (long long)group);
+    rad_enc_copy_str(p.enc.transform, t);
+    rad_enc_add_plane(&p.enc, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&p.enc, "scale", sdt, 1, group);
+    rad_enc_add_table(&p.enc, "table", RAD_F32, 1, 16);
+    p.size(N, K);
+    std::memcpy(p.data[2].data(), kW4nlTable, sizeof kW4nlTable);
+    const int64_t ng = K / group, crow = p.row_bytes(0);
+    std::vector<float> v((size_t)group);
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < ng; ++g) {
+            for (int64_t j = 0; j < group; ++j) v[(size_t)j] = w[(size_t)(n * K + g * group + j)];
+            h_fwht(v.data(), group);
+            float amax = 0.0f;
+            for (float x : v) amax = std::max(amax, std::fabs(x));
+            float s = amax > 0 ? amax / 22.0f : 1.0f;
+            rad_store_f32(p.data[1].data(), sdt, n * ng + g, s);
+            s = rad_load_f32(p.data[1].data(), sdt, n * ng + g);
+            for (int64_t j = 0; j < group; ++j) {
+                const float u = v[(size_t)j] / s;
+                int best = 0;
+                for (int c = 1; c < 16; ++c)
+                    if (std::fabs(u - kW4nlTable[c]) < std::fabs(u - kW4nlTable[best])) best = c;
+                rad_store_code(p.data[0].data() + n * crow, RAD_U4, g * group + j, best);
+            }
+            rad_store_f32(p.data[1].data(), sdt, n * ng + g, s / (float)group);
+        }
+    return p;
+}
+
+static void moe_w4_rot(const Plugin& pl) {
+    const char* what = "moe_gemm_w4a8h/w4nla8h/w4nl64a8h/w5nl64a8h + had_quant_act_fp8 vs the f32 "
+                       "they approximate";
+    const RadKernelInfo* r  = find(pl, "moe_gemm_w4a8");
+    const RadKernelInfo* qp = find(pl, "quant_act_fp8");
+    const RadKernelInfo* qh = find(pl, "had_quant_act_fp8");
+    if (!r || !r->layout || !r->relayout || !qp || !qh) {
+        ok(what, false, "row or hooks absent");
+        return;
+    }
+
+    const int64_t ne = 3, N = 64, K = 256, group = 128, top_k = 2, Tr = 24;
+    const int64_t kb = K / group, M = Tr / top_k;
+
+    /* The source weight and activation in float, with outliers every 37th and 23rd column at six
+     * times the body (milder than a real MoE input, enough to separate the grids). */
+    std::vector<float>    wsrc((size_t)(ne * N * K));
+    std::vector<uint16_t> xbf ((size_t)(M * K));
+    std::vector<float>    xsrc((size_t)(M * K));
+    for (int64_t e = 0; e < ne; ++e)
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t k = 0; k < K; ++k) {
+                float v = (float)(((e * 7 + n * 31 + k * 17) % 61) - 30) / 37.0f;
+                if (k % 37 == 0) v *= 6.0f;
+                wsrc[(size_t)((e * N + n) * K + k)] = v;
+            }
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t k = 0; k < K; ++k) {
+            float v = (float)(((m * 29 + k * 11) % 53) - 26) / 41.0f;
+            if (k % 23 == 0) v *= 6.0f;
+            /* Rounded through bf16 here, so the oracle reads the device's value and the residual
+             * is the format's. */
+            const uint16_t h = h_to_bf16(v);
+            xbf [(size_t)(m * K + k)] = h;
+            xsrc[(size_t)(m * K + k)] = h_bf16(h);
+        }
+
+    /* The same uneven routing the byte-level case uses, tail dropped. */
+    std::vector<int32_t> off((size_t)(ne + 1), 0), sorted((size_t)Tr, -1);
+    const int64_t live = Tr - 3;
+    for (int64_t e = 0; e <= ne; ++e) off[(size_t)e] = (int32_t)((live * e) / ne);
+    off[(size_t)ne] = (int32_t)live;
+    for (int64_t i = 0; i < live; ++i) sorted[(size_t)i] = (int32_t)((i * 7 + 3) % Tr);
+
+    void* d_x  = dalloc(xbf.size() * 2);
+    void* d_s  = dalloc(sorted.size() * 4);
+    void* d_o  = dalloc(off.size() * 4);
+    st_memcpy(d_x, xbf.data(),    xbf.size() * 2,    hipMemcpyHostToDevice);
+    st_memcpy(d_s, sorted.data(), sorted.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_o, off.data(),    off.size() * 4,    hipMemcpyHostToDevice);
+
+    /* The exact answer in the original coordinates: no rotation, no grid, f64 accumulation. */
+    std::vector<double> want((size_t)(Tr * N), 0.0);
+    for (int64_t i = 0; i < live; ++i) {
+        const int64_t tok = sorted[(size_t)i] / top_k;
+        int64_t e = 0;
+        while (e + 1 < ne && off[(size_t)(e + 1)] <= i) ++e;
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k)
+                acc += (double)wsrc[(size_t)((e * N + n) * K + k)] *
+                       (double)xsrc[(size_t)(tok * K + k)];
+            want[(size_t)(i * N + n)] = acc;
+        }
+    }
+
+    /* Six formats: plain; rotated; rotated with the w4nl codebook (the codes view takes the table
+     * and the kernel decodes it); the codebook at E4M3 scales per 64 and per 32 of K (the scale
+     * view takes the fixed second level); and the five-bit codebook per 64, with its signs in a
+     * separate plane. */
+    double rel[6] = { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
+    for (int pass = 0; pass < 6; ++pass) {
+        const bool rot = pass >= 1, nl = pass >= 2, g64 = pass >= 3, w5 = pass == 5;
+        const int64_t sub = pass == 4 ? 4 : g64 ? 2 : 1;   /* scale groups per 128 */
+        const char* dt = w5 ? "w5nl64a8h" : pass == 4 ? "w4nl32a8h" : g64 ? "w4nl64a8h"
+                       : nl ? "w4nla8h" : rot ? "w4a8h" : "w4a8";
+
+        std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", group), PS("dtype", dt) };
+        const int64_t wbytes = w5 ? N * K / 8 * 5 : N * K / 2;
+        std::vector<uint8_t>  wq((size_t)(ne * wbytes), 0);
+        std::vector<uint16_t> ws((size_t)(ne * N * kb * (sub > 2 ? 2 : 1)), 0);   /* 2 or 4 B/128 */
+        for (int64_t e = 0; e < ne; ++e) {
+            const std::vector<float> we(wsrc.begin() + e * N * K, wsrc.begin() + (e + 1) * N * K);
+            const Planes pe = g64 ? nl64_planes(we, N, K, 128 / sub, w5)
+                            : nl  ? nl_planes(we, N, K, group, RAD_BF16)
+                                  : int4_planes(we, N, K, group, RAD_BF16, rot);
+            std::vector<uint8_t> w, sc;
+            RadLayout lw;
+            const int rw = nl ? stored(r, lp, 2, pe, { "codes", "table" }, &w, &lw)
+                              : stored(r, lp, 2, pe, { "codes" }, &w, &lw);
+            const int rs = g64 ? stored(r, lp, 3, pe, { "scale", "scale.1" }, &sc)
+                               : stored(r, lp, 3, pe, { "scale" }, &sc);
+            if (rw != RAD_OK || rs != (g64 ? RAD_OK : RAD_E_UNSUPPORTED)) {
+                ok(what, false, "relayout rc " + std::to_string(rw) + "/" + std::to_string(rs));
+                return;
+            }
+            /* The encoding is the only guard against a mis-served container (arrangement,
+             * extents and byte count are identical across formats), so the hook must accept the
+             * encoding its dtype names and refuse the other. */
+            if (e == 0) {
+                const Planes other = int4_planes(we, N, K, group, RAD_BF16, nl || !rot);
+                std::vector<uint8_t> scratch;
+                const int ro = stored(r, lp, 2, other, { "codes" }, &scratch);
+                const char* want_tag = w5 ? "moew5nh" : nl ? "moew4nh" : "moew4h";
+                if (ro != RAD_E_DTYPE || !lw.tag ||
+                    (std::strstr(lw.tag, want_tag) != nullptr) != rot) {
+                    ok(what, false, std::string("the hook does not tell the formats apart: tag ") +
+                                    (lw.tag ? lw.tag : "(none)") + ", the other encoding rc " +
+                                    std::to_string(ro));
+                    return;
+                }
+            }
+            if ((int64_t)w.size() != wbytes) {
+                ok(what, false, std::string(dt) + " stored " + std::to_string(w.size()) +
+                                " code bytes for " + std::to_string(wbytes));
+                return;
+            }
+            std::memcpy(wq.data() + (size_t)(e * wbytes), w.data(), w.size());
+            std::memcpy((uint8_t*)ws.data() + (size_t)e * sc.size(), sc.data(), sc.size());
+        }
+
+        /* The activation goes through the device quantiser, whose rotation must match the one
+         * the weight's planes were quantised under. */
+        void* d_q  = dalloc((size_t)(M * K));
+        void* d_qs = dalloc((size_t)(M * kb) * 4);
+        std::vector<RadTensor> qt = {
+            T(d_x,  RAD_BF16,    { M, K }),
+            T(d_q,  RAD_F8E4M3,  { M, K }),
+            T(d_qs, RAD_F32,     { M, kb }),
+        };
+        std::vector<RadParam> qps = {
+            PI("M", M), PI("n", K), PI("group", group), PS("dtype", "bf16"),
+        };
+        RadArgs qa;
+        std::memset(&qa, 0, sizeof(qa));
+        qa.t = qt.data(); qa.n_t = (int)qt.size();
+        qa.p = qps.data(); qa.n_p = (int)qps.size();
+        const int qrc = (rot ? qh : qp)->launch(&qa, nullptr);
+        st_stream_sync(nullptr);
+        if (qrc != RAD_OK) {
+            ok(what, false, std::string("quantiser rc=") + std::to_string(qrc)); return;
+        }
+
+        void* d_w  = dalloc(wq.size());
+        void* d_ws = dalloc(ws.size() * 2);
+        void* d_y  = dalloc((size_t)(Tr * N * 2));
+        st_memcpy(d_w,  wq.data(), wq.size(),     hipMemcpyHostToDevice);
+        st_memcpy(d_ws, ws.data(), ws.size() * 2, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = {
+            T(d_q,  RAD_F8E4M3,   { M, K }),
+            T(d_qs, RAD_F32,      { M, kb }),
+            T(d_w,  w5 ? R4D_DT_MOEW5 : R4D_DT_MOEW4, { ne, N, K }),
+            g64 ? T(d_ws, RAD_F8E4M3, { ne, N, sub * kb }) : T(d_ws, RAD_BF16, { ne, N, kb }),
+            T(d_s,  RAD_I32,      { Tr }),
+            T(d_o,  RAD_I32,      { ne + 1 }),
+            T(d_y,  RAD_BF16,     { Tr, N }),
+        };
+        moe_parity_tables(ts, ne, w5 ? 5 : 4, g64 ? 8 : 16);
+        std::vector<RadParam> ps = {
+            PI("M", M), PI("N", N), PI("K", K), PI("n_expert", ne), PI("top_k", top_k),
+            PI("group", group), PS("a_order", "token"), PS("dtype", dt),
+        };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) {
+            ok(what, false, std::string("launch rc=") + std::to_string(rc)); return;
+        }
+
+        std::vector<uint16_t> got((size_t)(Tr * N));
+        st_memcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost);
+        double num = 0.0, den = 0.0;
+        for (int64_t i = 0; i < live * N; ++i) {
+            const double d = (double)h_bf16(got[(size_t)i]) - want[(size_t)i];
+            num += d * d;
+            den += want[(size_t)i] * want[(size_t)i];
+        }
+        rel[pass] = den > 0.0 ? std::sqrt(num / den) : -1.0;
+    }
+
+    /* 0.6 is deliberately loose, well above the formats' error, so a better quantiser needs no
+     * change here. A mis-served container (rotated activation, unrotated weight) measures around 5,
+     * since the rotated values are also sqrt(128) larger. */
+    bool pass = true;
+    for (double x : rel) pass = pass && x >= 0.0 && x < 0.6;
+    /* Printed even on a pass, to compare the formats (`ok` shows detail only on failure). A kernel
+     * decoding w4nl codes as -8..7 would measure near 1. */
+    std::printf("        rel_l2 vs f32: w4a8 %.4f, w4a8h %.4f, w4nla8h %.4f, w4nl64a8h %.4f, "
+                "w4nl32a8h %.4f, w5nl64a8h %.4f\n", rel[0], rel[1], rel[2], rel[3], rel[4], rel[5]);
+    /* The finer groups must improve on the coarser form (a fold reading the wrong group's scale,
+     * or bytes in another order, would not), and the fifth bit must too: a sign plane misread or
+     * ignored flips half the signs (near 1), and the wrong row's lands well above w4nl64a8h. */
+    pass = pass && rel[3] < rel[2] && rel[4] < rel[3] && rel[5] < 0.75 * rel[3];
+    ok(what, pass, "rel_l2 w4a8 " + std::to_string(rel[0]) + ", w4a8h " + std::to_string(rel[1]) +
+                   ", w4nla8h " + std::to_string(rel[2]) + ", w4nl64a8h " + std::to_string(rel[3]) +
+                   ", w4nl32a8h " + std::to_string(rel[4]) + ", w5nl64a8h " +
+                   std::to_string(rel[5]));
+}
+
 static void moe_w4_unlayout(const Plugin& pl) {
     const char* what = "moe_gemm_w4a8's arranged plane, vs the stated format and its inverse";
     const RadKernelInfo* r = find(pl, "moe_gemm_w4a8");
@@ -44303,6 +44561,12 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
         if (!g_case) std::printf("\nthe arranged plane, against the stated format and its "
                                  "inverse\n");
         moe_w4_unlayout(pl);
+    }
+
+    if (sel("had_quant_act_fp8")) {
+        if (!g_case) std::printf("\nthe ROTATED 4-bit expert format, against the f32 it "
+                                 "approximates\n");
+        moe_w4_rot(pl);
     }
 
     if (g_case && !std::strcmp(g_case, "w5a16_perf")) {

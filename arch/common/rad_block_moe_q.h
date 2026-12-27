@@ -1812,25 +1812,22 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (a8) {
         const bool pair = w.eff.q8 && w.eff.s8 && w.eff.q8_rot && w.eff.g8 == RAD_SCALE_GROUP;
         /* A clamped layer: GateQuant clamps into the bf16 plane, then quantises it into the
-         * rotated codes. A codebook (W5NL, W6NL) down projection reads rotated E4M3, which no
-         * clamp writes, so it is served unclamped only. */
-        const bool clamp_codebook = down_codebook_fp8 && c.swiglu_limit > 0;
+         * rotated codes the down projection reads: the rotated int8 pair, or for a codebook
+         * (W5NL, W6NL) down projection behind a trellis gate_up the rotated E4M3 pair
+         * (had_quant_act_fp8), as an E4M3 routed arm does (the fork's a8c3aebd). */
         for (const Cohort& co : cohorts) {
             const int f0 = co.s[0].f, f1 = co.s[1].f;
             const bool down_supported =
                 down_codebook_fp8 ? (w.eff.q && w.eff.s && kMoeFmts[f1].served)
                                   : kMoeFmts[f1].served8 != nullptr;
-            if (!pair || !c.expert_rot || !kMoeFmts[f0].served8 || !down_supported || c.calib ||
-                clamp_codebook) {
+            if (!pair || !c.expert_rot || !kMoeFmts[f0].served8 || !down_supported || c.calib) {
                 fprintf(stderr, "radiance: layer %d: int8 activations meet rotated experts (int8, "
                                 "four-bit, or the codebook at E4M3 scales a 64 or 32 of K) through "
                                 "rotated codes at one scale a 128 of K, outside calibration; these "
-                                "are %s / %s%s%s\n", l,
+                                "are %s / %s%s\n", l,
                         kMoeFmts[f0].label(),
                         kMoeFmts[f1].label(),
-                        pair ? "" : ", and the gated product's int8 pair is not that",
-                        clamp_codebook ? ", and a W5NL or W6NL down projection is served unclamped only"
-                                       : "");
+                        pair ? "" : ", and the gated product's int8 pair is not that");
                 return RAD_E_UNSUPPORTED;
             }
         }
