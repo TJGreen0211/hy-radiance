@@ -199,6 +199,7 @@ int Engine::step_state_init() {
             depth_cfg_.load      = true;
             depth_load_on_       = true;
             depth_cfg_.load_from = std::max(1, cfg_.draft_depth_load_from);
+            depth_cfg_.explore_every = std::max(0, cfg_.draft_depth_explore);
             depth_cfg_.load_min  = std::min(std::max(cfg_.draft_depth_load_min, 1), depth_cfg_.max);
             depth_cfg_.late      = cfg_.draft_depth_load_late;
             depth_cfg_.late_lag  = 1;
@@ -475,6 +476,14 @@ int Engine::tree_compact(int rows) {
  * The commit of the step in flight moves behind those decisions (the step loop collects after
  * issue_ahead), so its tokens are streamed up to the chain's rounds later than with a fixed chain;
  * the card is not held up by that. */
+/* The drafts an exploring step verifies whatever the tables say (DraftDepthCfg::force), 0 for the
+ * others: every explore_every-th load-aware step of fewer than kExploreBelow drafting rows, counted
+ * by steps alone (fork 38b1dc17). */
+int Engine::depth_explore_force(bool load, int n) {
+    if (!load || depth_cfg_.explore_every <= 0 || n >= DraftDepthCfg::kExploreBelow) return 0;
+    return (++depth_explore_n_ % (uint64_t)depth_cfg_.explore_every) == 0 ? depth_cfg_.max : 0;
+}
+
 int Engine::depth_row_nodes(int i) const {
     if (!depth_cfg_.on) return serial_done_;
     if (i < 0 || (size_t)i >= depth_of_.size()) return 0;
@@ -615,11 +624,14 @@ void Engine::depth_step_note(const RadBatch* b, const StepOut& so) {
         if (i < so.first_row.size() && so.first_row[i] >= 0)
             tokens += 1 + std::max(0, i < so.accepted.size() ? so.accepted[i] : 0);
     }
-    const int n = serial_rows_;
-    if (depth_online_on_ && pure && n >= 1 && serial_done_ >= 1 && tokens > 0 &&
+    /* A block drafter's step is one pass, priced as one round (fork e71cb41e). */
+    const bool blk = block_drafting();
+    const int n = blk ? block_rows_ : serial_rows_;
+    const int rounds = blk ? (block_rows_ > 0 ? 1 : 0) : serial_done_;
+    if (depth_online_on_ && pure && n >= 1 && rounds >= 1 && tokens > 0 &&
         depth_note_step_ == b->step - 1 && depth_note_rows_ == n) {
         const double ms = std::chrono::duration<double, std::milli>(now - depth_note_t_).count();
-        draft_depth_online_step(depth_cfg_, &depth_online_, n, (int)b->n_tok, serial_done_, ms, tokens);
+        draft_depth_online_step(depth_cfg_, &depth_online_, n, (int)b->n_tok, rounds, ms, tokens);
     }
     depth_note_t_ = now;
     depth_note_step_ = pure ? b->step : -2;
@@ -762,6 +774,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         for (const StepEntry& pe : sched_.plan().e) depth_other_rows_ += pe.produces_token;
         depth_other_rows_ = std::max(0, depth_other_rows_ - n);
         depth_load_step_ = depth_cfg_.load && n >= depth_cfg_.load_from;
+        depth_cfg_.force = depth_explore_force(depth_load_step_, n);
     }
 
     /* Pass 0, then rounds 2..rounds: round 1 has no pass of its own. */
@@ -1384,6 +1397,38 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 #endif
         }
         RAD_TRY(rad_event_sync(depth_ev_[0]));
+        /* --draft-depth-load over the block (fork e71cb41e): a step of load-from sequences or more
+         * chooses each row's verified prefix by the cost model over all of the block's laws --
+         * the drafts whose expected acceptance pays their verify rows, at the prices the server
+         * measures (online) -- instead of a confidence threshold alone. The `top` statistic. */
+        depth_other_rows_ = 0;
+        for (const StepEntry& pe : sched_.plan().e) depth_other_rows_ += pe.produces_token;
+        depth_other_rows_ = std::max(0, depth_other_rows_ - n);
+        depth_load_step_ = depth_cfg_.load && n >= depth_cfg_.load_from;
+        if (depth_load_step_ && (size_t)n <= depth_row_.size()) {
+            for (int i = 0; i < n; ++i) {
+                DraftDepthRow& row = depth_row_[(size_t)i];
+                draft_depth_begin(depth_cfg_, &row, (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u);
+                if (row.lawless) continue;
+                for (int r = 1; r <= steps && r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
+                    const RadMtpCoupleState& cs =
+                        couple_readback_[(size_t)(r - 1) * (size_t)couple_rows_ + (size_t)i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
+                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                    if (st < 0.0) break;
+                    draft_depth_observe(&row, r, st);
+                }
+            }
+            /* A row with no law verifies the whole block, as the threshold rule below does
+             * (--draft-depth-lawless N: N of it). */
+            DraftDepthCfg bc = depth_cfg_;
+            bc.lawless = df2_lawless_ > 0 ? std::min(std::max(df2_lawless_, mn), mx) : mx;
+            bc.force = depth_explore_force(true, n);
+            draft_depth_block_load(bc, depth_row_.data(), n, steps, depth_other_rows_);
+            for (int i = 0; i < n; ++i)
+                depth_of_[(size_t)i] = std::max(mn, std::min(depth_row_[(size_t)i].depth, mx));
+            return RAD_OK;
+        }
         const int lawless_cap = df2_lawless_ > 0 ? df2_lawless_ : mx;
         for (int i = 0; i < n; ++i)
             depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,
@@ -1406,6 +1451,29 @@ int Engine::finish_block_drafter(const StepOut& so) {
             return RAD_E_STATE;
         }
     }
+    /* --draft-depth adaptive over the block: what the verify of d drafts accepted, by d, and with
+     * --draft-depth-load-calib online the chain it settled (fork e71cb41e's couple_settle). */
+    if (depth_cfg_.on && mtp_couple_ && !tree_) {
+        const StepPlan& plan = sched_.plan();
+        for (size_t i = 0; i < plan.e.size(); ++i) {
+            const StepEntry& e = plan.e[i];
+            if (so.first_row[i] < 0 || e.n_spec <= 0 || e.n_spec > (int)RAD_MTP_COUPLE_MAX_ROUNDS ||
+                e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
+                continue;
+            const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
+            const uint32_t dm = d.mode & 0xFFu;
+            if (d.seq != e.seq || (dm != 0u && dm != 1u)) continue;
+            if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
+                const DepthPend& pd = depth_pend_[(size_t)e.card];
+                if (pd.depth > 0 && pd.seq == e.seq && pd.depth == e.n_spec)
+                    draft_depth_online_chain(depth_cfg_, &depth_online_, pd.depth, pd.rule,
+                                             std::max(0, so.accepted[i]), pd.s, pd.n_s);
+            }
+            depth_stats_.acc[e.n_spec] += (uint64_t)std::max(0, so.accepted[i]);
+            ++depth_stats_.acc_n[e.n_spec];
+        }
+    }
+    for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
     sched_.block_end();
     if (block_rows_ <= 0) return RAD_OK;
 
@@ -1447,6 +1515,29 @@ int Engine::finish_block_drafter(const StepOut& so) {
                               ? std::min(depth_of_[(size_t)i], steps)
                               : steps;
         const int rc = sched_.set_draft(seq, d, k_use, tree_ ? S.par : nullptr);
+        /* --draft-depth-load-calib online: the chain as the next verify settles it, with the
+         * `top` statistics the tables are by (fork e71cb41e). */
+        if (depth_online_on_ && depth_cfg_.on && !tree_ && rc == RAD_OK && mtp_couple_ &&
+            couple_readback_ && (size_t)i < depth_row_.size() &&
+            (couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
+            const int32_t card = block_row_[(size_t)i].card;
+            if (card >= 0 && (size_t)card < depth_pend_.size()) {
+                DepthPend& pd = depth_pend_[(size_t)card];
+                pd.seq = seq;
+                pd.depth = k_use;
+                pd.rule = 0;
+                pd.n_s = 0;
+                for (int r = 1; r <= steps && r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
+                    const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                    if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
+                    const double st = draft_depth_stat(cs, r, DRAFT_DEPTH_TOP);
+                    if (st < 0.0) break;
+                    pd.s[r - 1] = (float)st;
+                    pd.n_s = r;
+                }
+                if (pd.n_s < k_use) pd.depth = 0;   /* a position with no law: not counted */
+            }
+        }
         if (mtp_couple_)
             RAD_TRY(bind_couple(seq, i, k_use, rc == RAD_OK, block_row_[(size_t)i].card));
     }

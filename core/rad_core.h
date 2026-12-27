@@ -1618,6 +1618,9 @@ struct Config {
      * Lossless: the rule reads draft-side laws of the step and tables fixed before it. */
     bool        draft_depth_load = false;
     int         draft_depth_load_from = 5;
+    /* every Nth load-aware step of fewer than 5 drafting rows verifies the whole chain, so the
+     * acceptance bins the rule never reaches are learnt (0 = never; fork 38b1dc17) */
+    int         draft_depth_explore = 20;
     int         draft_depth_load_min = 2;
     bool        draft_depth_load_late = true;
     bool        draft_depth_load_online = true;

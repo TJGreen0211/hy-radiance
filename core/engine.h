@@ -1258,6 +1258,8 @@ private:
     /* Drafting row i's depth after issue_serial_drafter: its own under the adaptive rule, else the
      * rounds every row ran. */
     int  depth_row_nodes(int i) const;
+    uint64_t depth_explore_n_ = 0;                       /* load-aware steps counted for DraftDepthCfg::force */
+    int  depth_explore_force(bool load, int n);
     int  depth_readback_issue(int round, int n);
     int  depth_observe_upto(int round, int n, const StepOut& so);
     void depth_log_stats(const char* when);

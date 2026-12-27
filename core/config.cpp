@@ -1374,6 +1374,12 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_int("--draft-depth-load-from", "N",
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
                 &Config::draft_depth_load_from, 1, 64),
+        opt_int("--draft-depth-explore", "N",
+                "--draft-depth-load: every Nth load-aware step of fewer than five\n"
+                "drafting sequences verifies the whole chain, so the acceptance bins the\n"
+                "rule never reaches are learnt (default 20; 0 = never). Counted by steps\n"
+                "alone: same output law",
+                &Config::draft_depth_explore, 0, 10000),
         opt_int("--draft-depth-load-min", "N",
                 "--draft-depth-load: rounds a load-aware step always runs (default 2)",
                 &Config::draft_depth_load_min, 1, 16),
