@@ -824,6 +824,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
+    /* The slot's chain belonged to whatever request held it: drop it rather than trust it. */
+    s.chain.reset();
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -1122,7 +1124,7 @@ bool Scheduler::publish_prefix(SchedReq& s) {
                 }
                 if (n_pub <= 0) return false;
             }
-            const int rc = pc_->insert(*s.req, pub_blocks_, n_pub);
+            const int rc = pc_->insert(*s.req, pub_blocks_, n_pub, &s.chain);
             if (rc < 0)
                 RAD_DEBUG("prefix cache: request %llu not published: %s",
                           (unsigned long long)s.req->id, rad_strerror(rc));
@@ -2508,7 +2510,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
-        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
+        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr,
+                                       &s.chain);
         if (h.given_back > 0) {
             m_.draft_refill_tokens += h.given_back;
             ++m_.draft_refills;
@@ -2936,7 +2939,7 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
         /* The same drafter-refill cap admit_one applies, so the credit is what admission adopts. */
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
-        const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
+        const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr, &s.chain);
         int64_t hit = h.n_attn_tokens;
         if (geo_.checkpoints() && h.n_linear_tokens < hit) hit = h.n_linear_tokens;
         if (geo_.exact && hit > 0) hit = geo_.grid_floor(hit);
