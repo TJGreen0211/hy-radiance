@@ -165,6 +165,12 @@ struct SchedMetricsCommon {
 
     /* --draft-suffix (suffix.h). */
     int64_t suffix_steps = 0;
+    /* Suffix proposals the global cache won (--draft-suffix-global-mib), lookups that found it
+     * mid-insert and skipped it, and accepted rows credited back to the responses the global
+     * chains came from (their LRFU). */
+    int64_t suffix_global = 0;
+    int64_t suffix_global_busy = 0;
+    int64_t suffix_global_credited = 0;
     int64_t suffix_rows = 0;
     int64_t suffix_accepted = 0;
     int64_t suffix_held_ahead = 0;

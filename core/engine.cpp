@@ -4571,6 +4571,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     if (serving) prefix_file_load();
     ranks_[0]->prefix.set_lrfu_half_life((double)cfg_.prefix_cache_lrfu_half_life_s);
     if (serving) RAD_TRY(pcache_open());
+    if (serving) gsuffix_open();
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
@@ -4638,6 +4639,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         prefix_file_save();
         /* --prefix-cache-dir: the cache goes to disk now that nothing runs. */
         pcache_flush(/*final=*/true);
+        gsuffix_save(/*final=*/true);
     }
     return ls < 0 ? ls : s;
 }

@@ -217,6 +217,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_suffix_rows_.advance_to(m.suffix_rows);
     c_suffix_accepted_.advance_to(m.suffix_accepted);
     c_suffix_held_ahead_.advance_to(m.suffix_held_ahead);
+    c_suffix_global_.advance_to(m.suffix_global);
+    c_suffix_global_busy_.advance_to(m.suffix_global_busy);
+    c_suffix_global_credited_.advance_to(m.suffix_global_credited);
     c_draft_zero_cycles_.advance_to(m.draft_zero_cycles);
     c_draft_probe_cycles_.advance_to(m.draft_probe_cycles);
     c_draft_zero_moves_.advance_to(m.draft_zero_moves);
@@ -544,6 +547,16 @@ std::string Metrics::render() const {
     w.counter("radiance:suffix_held_ahead_total",
               "Decode steps not issued ahead of the previous commit because the sequence's "
               "history ended in a recurring pattern (--draft-suffix).", L, c_suffix_held_ahead_.get());
+    w.counter("radiance:suffix_global_total",
+              "Suffix steps whose chain came from the cache of earlier responses "
+              "(--draft-suffix-global-mib), which expected more accepted tokens.", L,
+              c_suffix_global_.get());
+    w.counter("radiance:suffix_global_busy_total",
+              "Global suffix lookups that found the cache mid-insert and skipped it.", L,
+              c_suffix_global_busy_.get());
+    w.counter("radiance:suffix_global_credited_total",
+              "Global suffix chains whose verify accepted a draft (credited to their response).", L,
+              c_suffix_global_credited_.get());
     /* Depth 0 and the hybrid (--draft-depth0 / --draft-hybrid), once either acted. */
     if (c_draft_zero_cycles_.get() > 0 || c_draft_probe_cycles_.get() > 0 ||
         c_draft_zero_moves_.get() > 0) {

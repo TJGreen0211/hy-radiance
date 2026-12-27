@@ -1393,6 +1393,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "cut the suffix chain where its path score (the product of the\n"
                 "follower frequencies along it, SuffixDecoding's D) falls under D\n(default 0.3)",
                 &Config::draft_suffix_min_score, "a number"),
+        opt_int_z("--draft-suffix-global-mib", "N",
+                "also propose from a cache of earlier responses across requests\n"
+                "(SuffixDecoding's global tree), up to N MiB (default 256; 0 off),\n"
+                "kept by LRFU score and across restarts in --prefix-cache-dir",
+                &Config::draft_suffix_global_mib, 0, INT32_MAX, "0 (off)"),
         opt_custom("--draft-model", "PATH", "NOT IMPLEMENTED -- merge the drafter at convert time",
                 [](const char*, const char*, Config*, ParseCtx*) {
                     RAD_ERR("--draft-model is not implemented. This engine loads its drafter from the "
