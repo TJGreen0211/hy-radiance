@@ -946,6 +946,11 @@ private:
      * a tree is verified only on a step issued ahead (Engine::step_loop), and the hybrid plans the
      * steps behind a long match after the commit, where a neighbour's tree could not be verified. */
     bool    draft_head_ = false;
+
+    /* --draft-suffix: indexes `r`'s committed history in `s`'s suffix index, proposing nothing.
+     * Called as each prefill chunk commits, so the first decode does not index the whole prompt
+     * (suffix.h). */
+    void suffix_index(SchedReq& s, const Request& r);
     /* Prompt lookup is the deployment's only drafter and --draft-window adaptive is on: its
      * proposals feed each sequence's estimate and are capped by its window, as a head's are. */
     bool lookup_adapt_ = false;
