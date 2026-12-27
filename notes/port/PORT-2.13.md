@@ -185,3 +185,28 @@ Window plan (~1.5 h, production stopped):
    up213 image and the new build: step ms and tokens a step from /stats deltas.
 3. If drafting is the gap: --draft-hybrid off and --draft-depth-lawless 3 on the new build.
 4. If step time is the gap: per-op stamps at 200K on both (stampgaps.py).
+
+## Window 2 result (Dec 27 05:55-08:05 UTC)
+Built c71854f4 (block cost rule + exploration), c4cb6f96 (global suffix cache), 384dee93 (config_test
+values) and 0e51c37f (thinking off -> no_think, fork e9b13775): image radiance-hy4:up213c
+(a0176c7b3377), 239/239 tests. Production switched to it at 08:05 UTC.
+
+The real cause of the "copy" gap: on 2.13 `reasoning_effort: none` (and every other spelling of
+thinking off) still reasoned, because Hy4's template takes only no_think/high and never reads
+enable_thinking. Every earlier port benchmark (decode_diff, agents_pressure, longctx) used
+reasoning_effort none, so the port was measured on its reasoning text and hy41 on answers: the
+earlier "+20-44 %" under load was inflated, and the long-context "copy slower / prose faster"
+split came from the same thing. The user's agent asks for thinking on both images, so its runs
+were not hit by this directly.
+
+Like for like after the fix (bench/lc-*, longctx.py; single stream, 8K-200K, step time equal on
+both at 28-31 ms):
+- answers (effort none): hy41 117.6 tok/s mean, up213c 115.8 (copy 149.5 / 147.9, prose 85.7 / 83.7)
+- thinking on:           hy41 121.0, up213c 127.3
+Under load (speed_ab.sh, answers): 1 stream 68.5 vs 69.7/72.9; 4 streams 214 vs 177/194;
+8 streams 330 vs 262/303; 5 agents 157.5 vs 121/141; 5 agents + cold 40K 110 vs 97/104;
+cold 40K TTFT under load 14.9 s vs 21-23 s. --draft-hybrid off: no change.
+
+Not reproduced in the synthetic runs: the user's real 8-12 % gap. Left candidates: the global
+suffix cache (warm on hy41 with 1,354 responses, missing on up213; up213c read the same file at
+start, 1,332 responses) and run-to-run spread (hy41's own real runs spread 112-131 tok/s).
