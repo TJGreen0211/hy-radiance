@@ -5702,6 +5702,14 @@ ROW_DEV_NOTUNE("had_quant_act_i8g", "had_quant_act_i8g", "quant",
     "bf16 in, int8 out in PLAIN ROW-MAJOR order with an f32 scale of amax/127 per (row, 128 columns); the factor of 128 of the unnormalised transform is left to the weight's stored scale (dtype i8a8h)",
     R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_had_quant_act_i8g),
 
+/* The rotated E4M3 pair for the rotated codebook experts where no fused producer writes their
+ * input: a clamped SwiGLU's product (GateQuant: clamp, then quantise). */
+ROW_DEV_NOTUNE("had_quant_act_fp8", "had_quant_act_fp8", "quant",
+    "a 128-wide Hadamard along K, then per-(row, 128-column) symmetric E4M3 quantisation",
+    "n a multiple of 128 and group 128",
+    "bf16 in, E4M3 out in PLAIN ROW-MAJOR order with an f32 scale of amax/448 per (row, 128 columns); the factor of 128 of the unnormalised transform is left to the weight's stored scale (dtypes w4a8h, w4nla8h, w4nl64a8h, w5nl64a8h, w6nl64a8h)",
+    R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_had_quant_act_fp8),
+
 ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
     "had_quant_act_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its own, one int8 scale for the pair",
     "n a multiple of 256 and group 256",
