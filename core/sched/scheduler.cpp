@@ -198,6 +198,16 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
 
+    if (cfg_.draft_suffix && cfg_.draft_suffix_global_mib > 0 && !gsuffix_.enabled()) {
+        GlobalSuffix::Config gc;
+        gc.kmin = cfg_.draft_suffix_min_match;
+        gc.kmax = std::min(cfg_.draft_suffix_min_match + (int)SuffixIndex::kExtra, (int)SuffixIndex::kMaxK);
+        gc.cap_bytes = cfg_.draft_suffix_global_mib << 20;
+        gc.half_s = (double)cfg_.prefix_cache_lrfu_half_life_s;
+        gsuffix_.configure(gc);
+        gsuffix_.start();
+    }
+
     /* A verify of more rows than an anchor-form state keeps replay records for is not served:
      * the gdn kernel leaves such a sequence's state and output unwritten, and a gdp state has no
      * record to replay for the rows past them. Every chain draft is cut to fit (step(),
@@ -1164,10 +1174,15 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * streams to drain (Engine::run_quiet). */
     s.req->cvec_hold.reset();
     s.req->cvec_hold2.reset();
+    /* The response joins the global suffix cache (a copy; the worker indexes it). */
+    if (gsuffix_.enabled() && !s.req->embed && !s.req->output.empty())
+        gsuffix_.submit(s.req->prompt.data(), (int64_t)s.req->prompt.size(),
+                        s.req->output.data(), (int64_t)s.req->output.size());
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     s.guard_ix.reset();
     s.suffix_ix.reset();
+    s.suffix_src = 0;
     if (lookup_gate_on_ && s.look.started && s.look.proposed > 0)
         RAD_DEBUG("prompt lookup: request %llu made %lld proposals, held back %lld (%lld drafts, "
                   "%lld of those scored came true); a %d-draft verify costs %.2f plain steps",
@@ -1793,11 +1808,28 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     if (!s.req) return 0;
     const Request& r = *s.req;
     const TokenSeq seq = history_of(r);
+    const int rows = std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC, verify_rows_ - 1 });
+    s.suffix_src = 0;
     const SuffixIndex::Out o =
-        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
-                                       verify_rows_ - 1 }),
+        s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match, rows,
                             cfg_.draft_suffix_min_score, out);
+    if (gsuffix_.enabled() && rows > 0) {
+        /* The global cache's chain, verified instead when it expects more accepted tokens
+         * (SuffixDecoding scores both trees by their followers' frequencies) -- and only when it
+         * expects more than the head's own chain accepts on average: a chain that replaces a
+         * better draft, and holds back the step issued ahead, costs speed. */
+        int32_t g[RAD_SCHED_MAX_SPEC];
+        const GlobalSuffix::Out go = gsuffix_.propose(seq, rows, cfg_.draft_suffix_min_score, g);
+        if (go.busy) ++m_.suffix_global_busy;
+        if (go.n > 0 && go.expect > o.expect &&
+            (head_verifies_ < 64 || (double)go.expect > head_accept_ewma_)) {
+            std::copy(g, g + go.n, out);
+            if (match) *match = go.match;
+            s.suffix_src = go.src;
+            ++m_.suffix_global;
+            return go.n;
+        }
+    }
     if (match && o.n > 0) *match = o.match;
     return o.n;
 }
@@ -4587,6 +4619,17 @@ int Scheduler::commit(StepResult& res) {
                                   (unsigned long long)r.id, now, was, draft_.yield(s.adapt, was),
                                   draft_.yield(s.adapt, now), est);
                     }
+                }
+                if (!e.suffix && !e.ngram) {
+                    /* The head's accepted drafts a verify, for the global suffix gate. */
+                    head_accept_ewma_ = head_verifies_ == 0 ? (double)a
+                                                            : 0.97 * head_accept_ewma_ + 0.03 * (double)a;
+                    ++head_verifies_;
+                }
+                if (e.suffix && s.suffix_src && a > 0) {
+                    /* The response the chain came from earned a reference (its LRFU score). */
+                    gsuffix_.credit(s.suffix_src);
+                    ++m_.suffix_global_credited;
                 }
                 if (e.suffix) {
                     ++m_.suffix_steps;

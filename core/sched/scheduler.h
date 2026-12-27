@@ -18,6 +18,7 @@
 #include "metrics.h"
 #include "ngram.h"
 #include "suffix.h"
+#include "gsuffix.h"
 #include "diag/diagnose.h"
 
 #include <atomic>
@@ -114,6 +115,9 @@ struct SchedReq {
     bool        draft_suffix = false;
     bool        suffix_hot = false;
     SuffixIndex suffix_ix;
+    /* --draft-suffix-global-mib: the response the verified suffix chain came from (0: the
+     * sequence's own index), credited when the verify accepts any of it (gsuffix.h). */
+    uint64_t    suffix_src = 0;
     /* Prompt lookup's index over prompt ++ output (ngram.h), built at the sequence's first lookup
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
@@ -792,6 +796,14 @@ private:
     bool          finished_beside_ = false;
     IKVManager*   kv_ = nullptr;
     IPrefixCache* pc_ = nullptr;
+    /* --draft-suffix-global-mib: earlier responses across requests (gsuffix.h; fork 33cbb805,
+     * 4e32307c, 08f02b4b). The head's accepted drafts a verify (EWMA) gate its chain. */
+    GlobalSuffix gsuffix_;
+    double       head_accept_ewma_ = 0.0;
+    int64_t      head_verifies_ = 0;
+public:
+    GlobalSuffix& global_suffix() { return gsuffix_; }
+private:
 
     /* Does a prefix-cache hit leave a hole in a block drafter's own KV? Only if some paged group
      * is neither prefix-cached nor restored from the window snapshot. prefix.cpp skips windowed

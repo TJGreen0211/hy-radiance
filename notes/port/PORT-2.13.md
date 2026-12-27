@@ -156,3 +156,32 @@ kernelcommon, renamed ops), so they do not move as single kernels.
 1 6 core/place/planner.cpp
 1 5 core/place/stager.cpp
 ```
+
+## Long-context decode gap (Dec 27) and the drafting ports
+Production on the port since Dec 27 01:31 UTC. The user's real agent prompt (161K -> 230K context,
+one session), 3 runs: 98.8 / 104.3 / 105.9 tok/s vs 113.1 / 118.8 on radiance-hy4:hy41 (8-12 %
+slower; per generated token +12.6 % by a per-request fit). Cold 161K alone: 48 s on both. Port
+counters over those runs: 29.4 ms a decode step (best 23.6), ~2.8 tokens a step, 69 % accepted.
+
+Differences found in code (not yet measured on the cards):
+- 2.13's depth cut for a block drafter (DFly2) is the confidence threshold only; the fork's
+  load-aware rule over the block (e71cb41e) and exploration (38b1dc17) were missing.
+  -> ported, c71854f4 (draft_depth_block_load, block settle into the online tables,
+  --draft-depth-explore, default 20).
+- The global suffix cache (33cbb805, 4e32307c, 08f02b4b) was missing (production: 256 MiB,
+  persisted as tj-gpt-flash.suffix in the prefix-cache dir). -> ported, next commit
+  (--draft-suffix-global-mib, default 256; radiance:suffix_global*_total metrics).
+  The store's startup cleanup only removes `<name>.<32 hex>` folders, so the .suffix file stays.
+- 2.13 adds --draft-hybrid on (prompt lookup instead of the head on 8+ token matches): untested.
+- Fork decode fusions not in 2.13 (fixed cost a step, not the context-dependent part):
+  gemm_nt_q_dual, moe_gather_inv_i8g, RADIANCE_HY4_FUSE_QPROJ, lm_head chain at M <= 2, D-10.
+
+Both ports only syntax-checked (production serving). Deferred: gsuffix_test.cpp and the fork's
+block-depth cases of mtp_rrs_test / sched_test.
+
+Window plan (~1.5 h, production stopped):
+1. Build + full tests.
+2. Single-stream decode at 8K / 50K / 100K / 200K, greedy and sampled, on hy41, the current
+   up213 image and the new build: step ms and tokens a step from /stats deltas.
+3. If drafting is the gap: --draft-hybrid off and --draft-depth-lawless 3 on the new build.
+4. If step time is the gap: per-op stamps at 200K on both (stampgaps.py).
