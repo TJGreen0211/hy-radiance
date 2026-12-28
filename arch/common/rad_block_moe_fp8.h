@@ -500,6 +500,11 @@ struct MoeFP8 {
      * weight's logical name, and libquant strips `.<e>.weight` to find the file. */
     const char* gram_gu_stem = nullptr;
     const char* gram_dn_stem = nullptr;
+    /* A quantised arm's tap dtypes (fp8a8 or i8a8) and the code pair down reads, as declared
+     * (gate_up's is gin_q / gin_s): the issue reads the same planes the declaration named. */
+    const char* gram_gu_dt = "fp8a8";
+    const char* gram_dn_dt = "fp8a8";
+    rad_buf gram_dn_q = 0, gram_dn_s = 0;
     mutable long long calib_rows = 0;
     mutable bool      calib_done = false;
     /* Per-expert down-projection Hessians (rad_arch.h: CalibExperts), beside the pooled one: a
@@ -1136,10 +1141,12 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * rotated codes the down projection reads: the rotated int8 pair, or for a codebook
          * (W5NL, W6NL) down projection behind a trellis gate_up the rotated E4M3 pair
          * (had_quant_act_fp8), as an E4M3 routed arm does. */
-        if (!pair || !c.expert_rot || !kServed8[fmt[0]] || !down_supported || c.calib) {
+        /* Calibration taps the codes these GEMMs read (gram_gu_dt / gram_dn_dt below), so it
+         * runs on an int8 arm too: a quantised model's own inputs, for a second pass. */
+        if (!pair || !c.expert_rot || !kServed8[fmt[0]] || !down_supported) {
             fprintf(stderr, "radiance: layer %d: int8 activations meet rotated experts (int8, "
                             "four-bit, or the codebook at E4M3 scales a 64 or 32 of K) through "
-                            "rotated codes at one scale a 128 of K, outside calibration; these "
+                            "rotated codes at one scale a 128 of K; these "
                             "are %s / %s%s\n", l,
                     kServed[fmt[0]] ? kServed[fmt[0]] : kServed8[fmt[0]],
                     kServed[fmt[1]] ? kServed[fmt[1]] : kServed8[fmt[1]],
@@ -1531,9 +1538,25 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                RAD_NOWEIGHTS),
                            {w.eff.x, b_gram_dn}, {b_gram_dn});
         } else {
+        /* The tap reads the codes each GEMM reads: E4M3 on an E4M3 arm; on an int8 arm (int8 or
+         * IQR experts, `a8`) gate_up's rotated int8 pair, and down's int8 pair -- or, behind a
+         * trellis gate_up with a codebook down (`down_codebook_fp8`), the rotated E4M3 pair the
+         * gated quantiser writes for it. An int8 model declares no E4M3 plane it does not read, so
+         * tapping `q` there would read nothing. gram_accum takes one scale per 128 of K. */
+        if (gin_g != RAD_FP8_BLOCK || (a8 && !down_codebook_fp8 && down_eff.cg() != RAD_FP8_BLOCK)) {
+            fprintf(stderr, "radiance: calibration of layer %d: the experts read int8 codes at one "
+                            "scale a %lld / %lld of K; the Gram tap takes one a %d\n", l,
+                    (long long)gin_g, (long long)down_eff.cg(), (int)RAD_FP8_BLOCK);
+            return RAD_E_UNSUPPORTED;
+        }
+        gram_gu_dt = a8 ? "i8a8" : "fp8a8";
+        gram_dn_dt = a8 && !down_codebook_fp8 ? "i8a8" : "fp8a8";
+        gram_dn_q = down_eff.cq();
+        gram_dn_s = down_eff.cs();
+        if (!gram_dn_q || !gram_dn_s) return RAD_E_INVAL;
         op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                      RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "fp8a8")),
+                                      RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", gram_gu_dt)),
                            RAD_NOWEIGHTS),
                        {gin_q, gin_s, b_gram_gu}, {b_gram_gu});
         /* The down tap's M is the sorted height `rows * top_k` (one row per (token, slot)).
@@ -1542,9 +1565,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_gram_dn = rw(b, RAD_OP(b, "gram_accum",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
                                       RAD_INT("n", c.n_ff_exp),
-                                      RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", "fp8a8")),
+                                      RAD_INT("group", RAD_FP8_BLOCK), RAD_STR("dtype", gram_dn_dt)),
                            RAD_NOWEIGHTS),
-                       {w.eff.q, w.eff.s, b_gram_dn}, {b_gram_dn});
+                       {gram_dn_q, gram_dn_s, b_gram_dn}, {b_gram_dn});
         }
         /* One launch per expert over its run of sorted rows, into its square of the scratch.
          * Transient: it is copied to the host before the next op is issued. */
@@ -1563,9 +1586,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
                                            RAD_INT("n", c.n_ff_exp),
                                            RAD_INT("group", RAD_FP8_BLOCK),
-                                           RAD_STR("dtype", "fp8a8")),
+                                           RAD_STR("dtype", gram_dn_dt)),
                                 RAD_NOWEIGHTS),
-                             {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
+                             {gram_dn_q, gram_dn_s, b_gram_dne}, {b_gram_dne});
         if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
     }
 
@@ -2173,12 +2196,11 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                         brows(b_gram_dn, c.n_ff_exp));
         } else {
         RAD_ISSUE_N(c_, op_gram_gu, rows,
-                    brow_slice(rot ? w.hr.q : w.h.q, r0, rows, g.n_embd),
-                    brow_slice(rot ? w.hr.s : w.h.s, r0, rows,
-                               g.n_embd / RAD_FP8_BLOCK),
+                    brow_slice(gin_q, r0, rows, g.n_embd),
+                    brow_slice(gin_s, r0, rows, g.n_embd / RAD_FP8_BLOCK),
                     brows(b_gram_gu, g.n_embd));
         RAD_ISSUE_N(c_, op_gram_dn, rows * k,
-                    brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
+                    brows(gram_dn_q, rows * k), brows(gram_dn_s, rows * k),
                     brows(b_gram_dn, c.n_ff_exp));
         }
         if (op_gram_dne) calib_experts_pass(c_, rows * k);
@@ -2286,8 +2308,8 @@ inline void MoeFP8::calib_experts_pass(RadCtx* c_, int64_t slots) const {
             RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(w.eff.x, r0, n, K), RAD_NONE,
                         brow_slice(b_gram_dne, e * K, K, K));
         else
-            RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(w.eff.q, r0, n, K),
-                        brow_slice(w.eff.s, r0, n, K / RAD_FP8_BLOCK),
+            RAD_ISSUE_N(c_, op_gram_dne, n, brow_slice(gram_dn_q, r0, n, K),
+                        brow_slice(gram_dn_s, r0, n, K / RAD_FP8_BLOCK),
                         brow_slice(b_gram_dne, e * K, K, K));
         calib_dne.rows[(size_t)e] += n;
     }

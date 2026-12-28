@@ -9,6 +9,7 @@
 #include "rad_plugin.h"
 #include "../arch/hyv4flash/hyv4flash.cpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -82,15 +83,45 @@ void bf16_encs(RadBuilder* b) {
 }
 
 
+/* The rotated computed trellis under one f32 scale a row (IQR, tcq_code=mad), as rad-convert
+ * records it (the arch test's enc_trellis), and the codebook at E4M3 scales a 64 of K (enc_nl64). */
+RadEncoding enc_trellis(uint32_t codes) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", codes, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 128;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+RadEncoding enc_i8(bool rot) {
+    RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    if (rot) rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+RadEncoding enc_nl64(int bits) {
+    RadEncoding e = rad_enc_affine(bits == 4 ? RAD_U4 : bits == 5 ? RAD_U5 : RAD_U6, RAD_F8E4M3,
+                                   1, 64);
+    rad_enc_add_plane(&e, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&e, "table", RAD_F32, 1, 1 << bits);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
 struct Declared {
     MetaKV mk = mini_meta();
     RadBuilder b;
     RadBuildCtx ctx = build_ctx();
     int rc = 0;
-    /* `lo:hi` 0:0 records every layer. */
+    /* `lo:hi` 0:0 records every layer; `encs` the container's expert forms (bf16 by default). */
     explicit Declared(const char* dir, int lo = 0, int hi = 0, long long tokens = 100, int world = 1,
-                      int rank = 0) {
+                      int rank = 0, void (*encs)(RadBuilder*) = nullptr) {
         bf16_encs(&b);
+        if (encs) encs(&b);
         ctx = build_ctx(rank, world);
         ctx.calib_dir = dir;
         ctx.calib_tokens = tokens;
@@ -294,6 +325,105 @@ TEST(a_prefill_step_issues_one_gram_a_site_and_stays_lint_clean) {
         /* The trunk's sites, and the two MoE layers' pooled gate_up and down Grams. */
         CHECK_EQ((size_t)count_issued(issued_ops(d.b, c), "gram_accum"),
                  d.model().calib.cf.sites.size() + 2 * 2);
+    }
+    clean_env();
+}
+
+/* A quantised model calibrates its own experts (a second pass, from its own inputs). On the int8
+ * arm (IQR experts) each expert tap reads the codes its GEMM reads: gate_up's rotated int8 pair
+ * (i8a8), and down's int8 pair behind a trellis down, or the rotated E4M3 pair behind the u4d5
+ * form (trellis gate_up, five-bit codebook down; fp8a8). An int8 model declares no E4M3 plane it
+ * does not read, so a tap on the E4M3 pair would read nothing. A prefill step stays lint clean. */
+TEST(an_iqr_model_taps_the_codes_its_expert_gemms_read) {
+    struct Form {
+        const char* what;
+        void (*encs)(RadBuilder*);
+        const char* dn_dt;
+    };
+    const Form forms[] = {
+        { "iqr u4 / w5nl64 (u4d5)", [](RadBuilder* b) {
+              b->encs[0].second = enc_trellis(RAD_U4);
+              b->encs[1].second = enc_nl64(5);
+          }, "fp8a8" },
+        { "iqr u4 / u4", [](RadBuilder* b) {
+              b->encs[0].second = b->encs[1].second = enc_trellis(RAD_U4);
+          }, "i8a8" },
+        /* u4d5 whole (data/recipes, D-21): the u5 trellis trunk with int8 down projections and
+         * head, the fusions at their defaults. The lint's `unwritten` rule then also says every
+         * trunk site reads a plane this model writes. */
+        { "u4d5: u5 trellis trunk, i8 downs and head, u4 / w5nl64 experts", [](RadBuilder* b) {
+              b->encs[0].second = enc_trellis(RAD_U4);
+              b->encs[1].second = enc_nl64(5);
+              b->encs.insert(b->encs.begin(), { { "attn_q_a.", enc_trellis(RAD_U5) },
+                                                { "attn_q_nope", enc_trellis(RAD_U5) },
+                                                { "attn_q_rope", enc_trellis(RAD_U5) },
+                                                { "attn_gate.", enc_trellis(RAD_U5) },
+                                                { "ffn_gate_up_shexp", enc_trellis(RAD_U5) },
+                                                { "ffn_gate_up.", enc_trellis(RAD_U5) },
+                                                { "ffn_latent_in", enc_trellis(RAD_U5) },
+                                                { "attn_output", enc_i8(true) },
+                                                { "ffn_down_shexp", enc_i8(true) },
+                                                { "ffn_down.", enc_i8(true) },
+                                                { "ffn_latent_out", enc_i8(true) },
+                                                { "output.weight", enc_i8(false) } });
+          }, "fp8a8" },
+    };
+    for (const Form& f : forms) {
+        fprintf(stderr, "form %s\n", f.what);
+        clean_env();
+        Declared d("/calib", 0, 0, 100, 1, 0, f.encs);
+        REQUIRE_EQ(d.rc, RAD_OK);
+        /* The routed GEMMs in declaration order: gate_up, down, per MoE layer; each layer's taps
+         * are its pooled gate_up, pooled down and per-expert down Grams, in that order. */
+        std::vector<const RecOp*> gemm, gram;
+        for (const auto& o : d.b.ops) {
+            if (o.op == "moe_gemm_q") gemm.push_back(&o);
+            if (o.op == "gram_accum") gram.push_back(&o);
+        }
+        REQUIRE_EQ(gemm.size(), (size_t)4);
+        std::vector<const RecOp*> ex;   /* the experts' taps: those reading a GEMM's codes */
+        for (const RecOp* g : gram)
+            for (const RecOp* m : gemm)
+                if (!g->reads.empty() && !m->reads.empty() && g->reads[0] == m->reads[0]) {
+                    ex.push_back(g);
+                    break;
+                }
+        REQUIRE_EQ(ex.size(), (size_t)6);   /* two layers, three taps each */
+        for (int l = 0; l < 2; ++l) {
+            const RecOp* gu = gemm[2 * l];
+            const RecOp* dn = gemm[2 * l + 1];
+            const RecOp* const t[3] = { ex[3 * l], ex[3 * l + 1], ex[3 * l + 2] };
+            /* Same codes and scales as the GEMM, in the GEMM's code type. */
+            CHECK_EQ(pstr(t[0], "dtype"), std::string("i8a8"));
+            CHECK(t[0]->reads[0] == gu->reads[0] && t[0]->reads[1] == gu->reads[1]);
+            for (int j = 1; j < 3; ++j) {
+                CHECK_EQ(pstr(t[j], "dtype"), std::string(f.dn_dt));
+                CHECK(t[j]->reads[0] == dn->reads[0] && t[j]->reads[1] == dn->reads[1]);
+            }
+        }
+        auto k = kit(d.b, {}, { 12 }, 0);
+        k->b.positions_h = k->pos.data();
+        RadCtx c{ .b = &d.b, .batch = &k->b };
+        hyv4flash::step(&c, &k->b);
+        CHECK_LINT(d.b, &c);
+        if (!c.step_fail.empty()) fprintf(stderr, "%s\n", c.step_fail.c_str());
+        CHECK(c.step_fail.empty());
+        /* The trunk's sites and the two MoE layers' pooled gate_up and down Grams, as for bf16
+         * experts, and each expert tap's issue reads the codes and scales it declared (the old
+         * issue named the E4M3 pair whatever the declaration said). */
+        CHECK_EQ((size_t)count_issued(issued_ops(d.b, c), "gram_accum"),
+                 d.model().calib.cf.sites.size() + 2 * 2);
+        int checked = 0;
+        for (const RecIssue& i : c.issues) {
+            const RecOp* o = d.b.op_of(i.op);
+            if (!o || o->op != "gram_accum") continue;
+            if (std::find(ex.begin(), ex.end(), o) == ex.end()) continue;
+            REQUIRE(i.opd.size() >= (size_t)2 && o->reads.size() >= (size_t)2);
+            CHECK(i.opd[0].handle == o->reads[0]);
+            CHECK(i.opd[1].handle == o->reads[1]);
+            ++checked;
+        }
+        CHECK_EQ(checked, 4);
     }
     clean_env();
 }

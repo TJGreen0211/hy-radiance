@@ -32233,10 +32233,14 @@ static void qsa_block_key_yarn_case(const Plugin& pl) {
  *
  * K = 260 is not a multiple of the 64-wide output tile (four live columns in the last) or of the
  * 128-wide scale group (four in the last), but is a multiple of four (the staging dword). */
-static void gram_accum_case(const Plugin& pl) {
-    const char* what = "gram_accum vs an f64 host Gram of the same bytes, accumulated twice";
+static void gram_accum_case(const Plugin& pl, bool i8 = false) {
+    /* `i8`: int8 codes (dtype i8a8) from quant_act_i8g -- an int8 trunk's inputs, and a quantised
+     * model's own expert inputs on the int8 arm (MoeFP8's tap on IQR experts). */
+    const char* what = i8 ? "gram_accum over int8 codes vs an f64 host Gram, accumulated twice"
+                          : "gram_accum vs an f64 host Gram of the same bytes, accumulated twice";
     const RadKernelInfo* g = find(pl, "gram_accum");
-    const RadKernelInfo* q = find(pl, "quant_act_fp8");
+    const RadKernelInfo* q = find(pl, i8 ? "quant_act_i8g" : "quant_act_fp8");
+    const uint32_t code_t = i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
     if (!g || !q) { ok(what, false, "row absent"); return; }
 
     const int64_t M = 200, K = 260, group = 128, kb = (K + group - 1) / group;
@@ -32256,7 +32260,7 @@ static void gram_accum_case(const Plugin& pl) {
 
     std::vector<RadTensor> qt = {
         T(d_x,  RAD_BF16,   { M, K }),
-        T(d_q,  RAD_F8E4M3, { M, K }),
+        T(d_q,  code_t,     { M, K }),
         T(d_qs, RAD_F32,    { M, kb }),
     };
     std::vector<RadParam> qps = {
@@ -32278,7 +32282,8 @@ static void gram_accum_case(const Plugin& pl) {
     std::vector<double> xd((size_t)(M * K));
     for (int64_t m = 0; m < M; ++m)
         for (int64_t k = 0; k < K; ++k)
-            xd[(size_t)(m * K + k)] = (double)h_e4m3(qc[(size_t)(m * K + k)]) *
+            xd[(size_t)(m * K + k)] = (i8 ? (double)(int8_t)qc[(size_t)(m * K + k)]
+                                          : (double)h_e4m3(qc[(size_t)(m * K + k)])) *
                                       (double)qsc[(size_t)(m * kb + k / group)];
 
     std::vector<double> want((size_t)(K * K), 0.0);
@@ -32296,12 +32301,12 @@ static void gram_accum_case(const Plugin& pl) {
     st_memcpy(d_h, seed.data(), seed.size() * 4, hipMemcpyHostToDevice);
 
     std::vector<RadTensor> ts = {
-        T(d_q,  RAD_F8E4M3, { M, K }),
+        T(d_q,  code_t,     { M, K }),
         T(d_qs, RAD_F32,    { M, kb }),
         T(d_h,  RAD_F32,    { K, K }),
     };
     std::vector<RadParam> ps = {
-        PI("M", M), PI("n", K), PI("group", group), PS("dtype", "fp8a8"),
+        PI("M", M), PI("n", K), PI("group", group), PS("dtype", i8 ? "i8a8" : "fp8a8"),
     };
     RadArgs a;
     std::memset(&a, 0, sizeof(a));
@@ -40995,6 +41000,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("gram_accum")) {
         if (!g_case) std::printf("\nthe GPTQ calibration accumulator, against an f64 host Gram\n");
         gram_accum_case(pl);
+        gram_accum_case(pl, true);
     }
 
     if (sel("gram_accum_bf16")) {
