@@ -1543,16 +1543,19 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * trellis gate_up with a codebook down (`down_codebook_fp8`), the rotated E4M3 pair the
          * gated quantiser writes for it. An int8 model declares no E4M3 plane it does not read, so
          * tapping `q` there would read nothing. gram_accum takes one scale per 128 of K. */
-        if (gin_g != RAD_FP8_BLOCK || (a8 && !down_codebook_fp8 && down_eff.cg() != RAD_FP8_BLOCK)) {
-            fprintf(stderr, "radiance: calibration of layer %d: the experts read int8 codes at one "
+        /* Down's codes are the gated quantiser's pair (`gq_exp.a`, `down_eff` above): what the
+         * down GEMM's issue reads. */
+        const ActFP8& dq = gq_exp.a;
+        if (gin_g != RAD_FP8_BLOCK || dq.cg() != RAD_FP8_BLOCK) {
+            fprintf(stderr, "radiance: calibration of layer %d: the experts read codes at one "
                             "scale a %lld / %lld of K; the Gram tap takes one a %d\n", l,
-                    (long long)gin_g, (long long)down_eff.cg(), (int)RAD_FP8_BLOCK);
+                    (long long)gin_g, (long long)dq.cg(), (int)RAD_FP8_BLOCK);
             return RAD_E_UNSUPPORTED;
         }
         gram_gu_dt = a8 ? "i8a8" : "fp8a8";
-        gram_dn_dt = a8 && !down_codebook_fp8 ? "i8a8" : "fp8a8";
-        gram_dn_q = down_eff.cq();
-        gram_dn_s = down_eff.cs();
+        gram_dn_dt = dq.q8_fed ? "i8a8" : "fp8a8";
+        gram_dn_q = dq.cq();
+        gram_dn_s = dq.cs();
         if (!gram_dn_q || !gram_dn_s) return RAD_E_INVAL;
         op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
