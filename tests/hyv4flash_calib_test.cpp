@@ -117,6 +117,7 @@ struct Declared {
     RadBuilder b;
     RadBuildCtx ctx = build_ctx();
     int rc = 0;
+    std::string err;   /* what the declaration wrote to stderr */
     /* `lo:hi` 0:0 records every layer; `encs` the container's expert forms (bf16 by default). */
     explicit Declared(const char* dir, int lo = 0, int hi = 0, long long tokens = 100, int world = 1,
                       int rank = 0, void (*encs)(RadBuilder*) = nullptr) {
@@ -127,7 +128,7 @@ struct Declared {
         ctx.calib_tokens = tokens;
         ctx.calib_layer_lo = lo;
         ctx.calib_layer_hi = hi;
-        rc = stderr_of_rc([&] { return hyv4flash::declare(&b, mk.meta(), &ctx); });
+        err = stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
     }
     const hyv4flash::Model& model() const { return *hyv4flash::models[rad_build_slot(&ctx)]; }
 };
@@ -339,39 +340,40 @@ TEST(an_iqr_model_taps_the_codes_its_expert_gemms_read) {
         const char* what;
         void (*encs)(RadBuilder*);
         const char* dn_dt;
+        bool qtrunk;   /* the trunk's linears quantised (int8-code GEMMs outside the experts) */
     };
     const Form forms[] = {
         { "iqr u4 / w5nl64 (u4d5)", [](RadBuilder* b) {
               b->encs[0].second = enc_trellis(RAD_U4);
               b->encs[1].second = enc_nl64(5);
-          }, "fp8a8" },
+          }, "fp8a8", false },
         { "iqr u4 / u4", [](RadBuilder* b) {
               b->encs[0].second = b->encs[1].second = enc_trellis(RAD_U4);
-          }, "i8a8" },
-        /* u4d5 whole (data/recipes, D-21): the u5 trellis trunk with int8 down projections and
-         * head, the fusions at their defaults. The lint's `unwritten` rule then also says every
-         * trunk site reads a plane this model writes. */
-        { "u4d5: u5 trellis trunk, i8 downs and head, u4 / w5nl64 experts", [](RadBuilder* b) {
+          }, "i8a8", false },
+        /* u4d5's recipe (D-21) on the trunk: the u5 trellis, int8 down projections and head, the
+         * fusions at their defaults. The lint's `unwritten` rule then also says every trunk site
+         * reads a plane this model writes. q_nope, q_rope and attn_output stay bf16 as in the arch
+         * test's int8 trunk: the mini model's K there (64) is under one 128-column group. */
+        { "u4d5 trunk: u5 trellis, i8 downs and head, u4 / w5nl64 experts", [](RadBuilder* b) {
               b->encs[0].second = enc_trellis(RAD_U4);
               b->encs[1].second = enc_nl64(5);
-              b->encs.insert(b->encs.begin(), { { "attn_q_a.", enc_trellis(RAD_U5) },
-                                                { "attn_q_nope", enc_trellis(RAD_U5) },
-                                                { "attn_q_rope", enc_trellis(RAD_U5) },
+              b->encs.insert(b->encs.begin(), { { "attn_output", rad_enc_plain(RAD_BF16) },
+                                                { "attn_q_a.", enc_trellis(RAD_U5) },
                                                 { "attn_gate.", enc_trellis(RAD_U5) },
                                                 { "ffn_gate_up_shexp", enc_trellis(RAD_U5) },
                                                 { "ffn_gate_up.", enc_trellis(RAD_U5) },
                                                 { "ffn_latent_in", enc_trellis(RAD_U5) },
-                                                { "attn_output", enc_i8(true) },
                                                 { "ffn_down_shexp", enc_i8(true) },
                                                 { "ffn_down.", enc_i8(true) },
                                                 { "ffn_latent_out", enc_i8(true) },
                                                 { "output.weight", enc_i8(false) } });
-          }, "fp8a8" },
+          }, "fp8a8", true },
     };
     for (const Form& f : forms) {
         fprintf(stderr, "form %s\n", f.what);
         clean_env();
         Declared d("/calib", 0, 0, 100, 1, 0, f.encs);
+        if (d.rc != RAD_OK) fprintf(stderr, "%s", d.err.c_str());
         REQUIRE_EQ(d.rc, RAD_OK);
         /* The routed GEMMs in declaration order: gate_up, down, per MoE layer; each layer's taps
          * are its pooled gate_up, pooled down and per-expert down Grams, in that order. */
@@ -381,6 +383,12 @@ TEST(an_iqr_model_taps_the_codes_its_expert_gemms_read) {
             if (o.op == "gram_accum") gram.push_back(&o);
         }
         REQUIRE_EQ(gemm.size(), (size_t)4);
+        /* The case means what it says: trunk GEMMs over int8 codes exactly when asked. */
+        int qt = 0;
+        for (const auto& o : d.b.ops)
+            if (o.op != "moe_gemm_q" && o.op != "gram_accum" && pstr(&o, "dtype").rfind("i8a8", 0) == 0)
+                ++qt;
+        CHECK_EQ(qt > 0, f.qtrunk);
         std::vector<const RecOp*> ex;   /* the experts' taps: those reading a GEMM's codes */
         for (const RecOp* g : gram)
             for (const RecOp* m : gemm)
