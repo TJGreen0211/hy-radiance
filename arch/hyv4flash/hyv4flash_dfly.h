@@ -202,7 +202,10 @@ struct Dfly {
                (int)depth);
         if (dfly_eps <= 0.0)
             no("dfly_rms_norm_eps %g must be positive", dfly_eps);
-        if (mf && *mf && std::strcmp(mf, "anchor") != 0 && std::strcmp(mf, "fuse012") != 0)
+        /* "slot0" is Hy4-flash's own config.json word for the anchor fusion (x[0] += gate * fused),
+         * which 2.13 served without reading this key: every Hy4-flash container carries it. */
+        if (mf && *mf && std::strcmp(mf, "anchor") != 0 && std::strcmp(mf, "slot0") != 0 &&
+            std::strcmp(mf, "fuse012") != 0)
             no("dfly_mtp_fusion '%s' is not built (anchor or fuse012)", mf);
         if (enable_hc && enable_lc)
             no("dfly_enable_hidden_correction and dfly_enable_logit_correction together are not built");

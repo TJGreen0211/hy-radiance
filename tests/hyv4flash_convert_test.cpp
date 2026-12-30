@@ -478,10 +478,10 @@ TEST(dfly21_is_stored_whole_and_served) {
     const struct { const char* name; const char* src; } kept[] = {
         { "dfly.fusion_gate1", "mtp_fusion.gate1" },
         { "dfly.fusion_gate2", "mtp_fusion.gate2" },
-        { "dfly.lc_gate.weight", "logit_correction.gate_proj.weight" },
-        { "dfly.lc_up.weight", "logit_correction.up_proj.weight" },
-        { "dfly.lc_down.weight", "logit_correction.down_proj.weight" },
-        { "dfly.lc_out.weight", "logit_correction.out_proj.weight" },
+        { "dfly.logit_correct_gate.weight", "logit_correction.gate_proj.weight" },
+        { "dfly.logit_correct_up.weight", "logit_correction.up_proj.weight" },
+        { "dfly.logit_correct_down.weight", "logit_correction.down_proj.weight" },
+        { "dfly.logit_correct_out.weight", "logit_correction.out_proj.weight" },
         { "dfly.confidence.weight", "confidence_head.proj.weight" },
     };
     for (const auto& k : kept) {
@@ -489,14 +489,14 @@ TEST(dfly21_is_stored_whole_and_served) {
         if (!e) { fprintf(stderr, "'%s' not stored\n", k.name); CHECK(false); continue; }
         CHECK(plain(f, k.name) == at(p + k.src));
     }
-    const RadFileEntry* out_w = f.find("dfly.lc_out.weight");
+    const RadFileEntry* out_w = f.find("dfly.logit_correct_out.weight");
     REQUIRE(out_w != nullptr);
     CHECK_EQ(out_w->shape[0], (int64_t)V);
     CHECK_EQ(out_w->shape[1], (int64_t)LC_RANK);
     const RadFileEntry* conf = f.find("dfly.confidence.weight");
     REQUIRE(conf != nullptr);
     CHECK_EQ(conf->shape[1], (int64_t)(H + LC_RANK));
-    for (const char* n : { "dfly.lc_embed_norm.weight", "dfly.lc_hidden_norm.weight", "dfly.lc_slot_scale" })
+    for (const char* n : { "dfly.logit_correct_embed_norm.weight", "dfly.logit_correct_hidden_norm.weight", "dfly.logit_correct_slot_scale" })
         CHECK(f.find(n) != nullptr);
     CHECK(f.find("dfly.correct_gate.weight") == nullptr);
     CHECK(f.find("dfly.correct_down.weight") == nullptr);

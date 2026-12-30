@@ -7,7 +7,6 @@
 #include "arch_fakes.h"
 #include "rad_test.h"
 
-extern "C" int rad_op_domain(RadCtx*, rad_op) { return RAD_DOMAIN_DEVICE; }
 
 #include "../arch/hyv4flash/hyv4flash.cpp"
 

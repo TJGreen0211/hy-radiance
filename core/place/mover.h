@@ -1221,6 +1221,8 @@ private:
     int64_t  file_buf_bytes_ = 0;
     char*    windows_ = nullptr;
     int      n_windows_ = 0;
+    char*    zero_region_ = nullptr;     /* zeroed host ptr: freed on destroy */
+    char*    zero_region_dev_ = nullptr; /* device-visible address for dummy table entries */
     /* Zeroed, as large as the largest helper_only unit: their table entries (E-01h). The passes
      * that route to one drop it for the helper, so no kernel reads it; a dead row that did would
      * read zeros. */

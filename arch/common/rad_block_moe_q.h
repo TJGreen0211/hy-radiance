@@ -3083,7 +3083,7 @@ inline bool MoeQ::pass_route(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
     if (hmask && (!scatter_inv || rfused || (c.ext_router && ext_scatter) ||
                   (!sgfused && !sfused && op_topk_scatter && rows <= topk_scatter_rows))) {
         (void)rad_step_fail(c_, "expert helper: this layer's routing sort takes no drop mask");
-        return;
+        return false;
     }
     if (sgfused) {
         RAD_ISSUE_N(c_, op_sigmoid_gemm_scatter, rows,
