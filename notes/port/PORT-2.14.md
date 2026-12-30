@@ -45,3 +45,36 @@ Rule: keep 2.14's behaviour, and put our features on top of it.
 4. **Benchmarks against `up213c`**: the quick bench (1/4/8 streams, 5 agents, cold 40K under load)
    and the KL check on the eval v2 set (`tools/hy41-quant`), which should match u4d5 on up213c to
    within the ±4% batching floor.
+
+## Window 1 (Dec 30): build, tests, quality, speed
+**Build:** image `radiance-hy4:up214` = `radiance:93a09ff3bf5c`, 268/268 host tests. Fixes needed
+(`93a09ff3`): two merge slips (mover.h's `zero_region_*`; `pass_route` returns bool in 2.14), the
+fork's three DFly2.1 pass tests dropped (2.14's `hyv4flash_dfly21_test` covers its drafter), the
+convert test on 2.14's `dfly.logit_correct_*` names, and **`dfly_mtp_fusion 'slot0'` accepted as
+the anchor fusion**: Hy4-flash's own config word, which 2.14 refused, so the Hy4 rollback file would
+have lost its drafter.
+
+**Quality** (eval v2, 620 docs, same batching as u4d5's up213c baseline): KL 0.0099 vs 0.0099,
++0.2% (95% −1.4..+1.9%); top-1 97.28 vs 97.32%. No source resolved.
+
+**KV:** 1,115,404 tokens a card (up213c 1,114,976; floor 1,114,120).
+
+**Speed** (production's config, tok/s; up213c one run, others means of three):
+
+| Arm | c1 | c4 | c8 | 5 agents ~100K | 5 agents + cold 40K | cold 40K TTFT |
+|---|---|---|---|---|---|---|
+| up213c | 65.5 | 204.5 | 328.6 | 144.9 | 113.5 | 15.3 s |
+| up214 | 77.0 | 218.4 | 349.7 | 168.4 | 113.3 | 14.2 s |
+| up214, no `draft-depth-load-from` | 84.5 | 237.7 | 350.2 | 153.3 | 118.0 | 14.2 s |
+
+`draft-depth-load-from: 1` stays: without it, 1–4 streams gain ~10% but 5 agents at 100K lose 9%,
+which is the production workload.
+
+## up214-speed (branch on up214-port)
+The five 2.13 speed commits replayed: P-16, S-08 (+ tests), S-09, S-06. Conflicts: sink.cpp keeps
+2.14's `prog_seq_` with S-08's deferred wake; mem_iface.h keeps 2.14's reused `toks_` with S-09's
+chain; sched_test keeps both suffix tests. **C-06 dropped:** 2.14 uploads only the history rows a
+step changed (`upload_rows`), its own answer to the same cost. Test fixes (`e51e823c`): the
+kept-chain test passed its chain where `keep` goes; the S-08 wake test takes 2.14's progress notice
+before sleeping. 268/268 host tests in the dev tree (`trigger_test`'s timing check failed once at
+`-j10` and passes alone).
