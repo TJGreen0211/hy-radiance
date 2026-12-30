@@ -78,3 +78,16 @@ step changed (`upload_rows`), its own answer to the same cost. Test fixes (`e51e
 kept-chain test passed its chain where `keep` goes; the S-08 wake test takes 2.14's progress notice
 before sleeping. 268/268 host tests in the dev tree (`trigger_test`'s timing check failed once at
 `-j10` and passes alone).
+
+**Speed of the speed items** (production's config, tok/s, means; `5 agents` alone swings ±10% run
+to run here):
+
+| Image | c1 | c4 | c8 | 5 agents ~100K | 5 agents + cold 40K | cold TTFT | runs |
+|---|---|---|---|---|---|---|---|
+| up214 | 76.0 | 217.9 | 351.3 | 168.9 | 113.2 | 14.3 s | 4 |
+| up214s (P-16, S-08, S-09, S-06) | 80.0 | 215.9 | 359.1 | 149.7 | 114.2 | 14.2 s | 4 |
+| up214n (up214s without P-16, `e209e7d0`) | 75.6 | 224.6 | 367.7 | 164.5 | 117.2 | 14.1 s | 3 |
+
+P-16 is reverted on `up214-speed-nop16`: with it, three of four runs of 5 agents at 100K fell to
+137–148 tok/s (one gave 171). Without it, up214n is level with or above up214 everywhere, by margins
+(c8 +5%, agents + cold +4%) that are within run-to-run noise. KV 1,115,404 tokens a card on all.
