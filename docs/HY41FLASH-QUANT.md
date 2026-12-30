@@ -96,8 +96,8 @@ The images were built from this branch: `radiance-hy4:hy41` at a4e330f0 for conv
 `radiance-hy4:hy41cal` at 7498068d for calibrating an IQR model. Use `docker/build.sh` with the `-E`
 exclusions in `tools/hy41-quant/calprobe_window.sh`.
 
-The numbers above were measured on an image from the 2.13 port branch, `up213-port`, which isn't in this
-repo. That branch serves the same files. Its batching differs slightly from this branch's, so measure
+The numbers above were measured on an image from the 2.13 port branch, `up213-port` (in this repo,
+commit 93a5cbf3). That branch serves the same files. Its batching differs slightly from this branch's, so measure
 both candidates on the same image.
 
 Time and machine figures below are from 2× R9700 (32 GB) and 91 GB of RAM.
