@@ -1,0 +1,36 @@
+# hy41-flash-iqr-v4-u4d5-r2 -- experiment (Dec 29): no measurable change from u4d5 (KL -0.1 %, 95 % -2.8..+2.9 %).
+# docs/HY41FLASH-QUANT.md.  CALIB=<boot grams> CALIB_U4D5=<grams recorded from u4d5> rad-convert ... --recipe <this>
+# hy41-flash-iqr-v4-u4d5-r2 (prepared Dec 28): u4d5 with no size, VRAM or speed change.
+#   - routed experts: Grams recorded from u4d5 itself ($CALIB_U4D5, tools/hy41-quant/calibrate2.sh, ~2.35M tokens)
+#     instead of the boot container; gate/up also rescale=1 (each row's f32 scale refitted under the
+#     Hessian; down's w5nl form has fp8 group scales, which rescale refuses)
+#   - Engram table: fp8 as in u4d5 (owner, Dec 28: bf16 only if these changes fail to help)
+#   - trunk, head, drafter: unchanged (trunk Grams stay $CALIB)
+# Hy4.1-flash's copy of hy4-flash-iqr-v4-u4.recipe (D-21): the same rules, calibrated from the boot
+# container's Grams ($CALIB), plus DFly2.1's logit-correction MLP at IQ8R as the
+# other draft linears. lc_out (K = 128) and the slot scales stay as shipped (bf16).
+blk.*.attn_q_a.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.attn_q_nope.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.attn_q_rope.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.attn_gate.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.ffn_gate_up.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.ffn_gate_up_shexp.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.ffn_latent_in.weight gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.16 calib=${CALIB} tcq_order=1
+blk.*.attn_output.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 damp=0.01 calib=${CALIB}
+blk.*.ffn_down.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 damp=0.01 calib=${CALIB}
+blk.*.ffn_down_shexp.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 damp=0.01 calib=${CALIB}
+blk.*.ffn_latent_out.weight gptq codes=i8 group=128 scale=bf16 transform=fwht128 damp=0.01 calib=${CALIB}
+blk.*.ffn_gate_up_exps.*.weight gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_gain=1.12 calib=${CALIB_U4D5} tcq_order=1 rescale=1
+blk.*.ffn_down_exps.*.weight gptq table=w5nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=${CALIB_U4D5}
+output.weight gptq codes=i8 group=128 scale=bf16 damp=0.01 calib=${CALIB}
+blk.*.engram_table.weight rtn codes=fp8_e4m3 block=1x* scale=bf16 rule=absmax
+dfly.blk.*.attn_q_a.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.blk.*.attn_q_b.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.blk.*.attn_gate.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.blk.*.attn_output.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.blk.*.ffn_gate_up.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.blk.*.ffn_down.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.fusion.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.lc_gate.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.lc_up.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dfly.lc_down.weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

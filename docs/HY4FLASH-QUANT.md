@@ -1,5 +1,8 @@
 # Quantising Hy4-flash: what to run, in this tree
 
+For Hy4.1-flash, the production u4d5 recipe, its calibration, its measured quality and every experiment
+tried on it are in [HY41FLASH-QUANT.md](HY41FLASH-QUANT.md).
+
 For whoever quantises `tencent/Hy4-flash` (bf16, 148 shards, 440 GB). Everything here is the short
 form; the reference is [ARCHITECTURES.md, hyv4flash](ARCHITECTURES.md#hyv4flash-tencent-hy4-flash).
 No real Hy4-flash weight has been through this tree: it was developed on random-weight dummies against the
