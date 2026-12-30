@@ -10248,6 +10248,9 @@ TEST(a_step_wakes_its_streams_once_it_has_released_the_step_lock) {
     f.commit_plain();
     server::SinkToken drop[8];
     CHECK_EQ(sink.read(drop, 8), 1);
+    /* 2.14: the prompt's progress is news to a waiting stream too; take it now, so the wait
+     * below sleeps until the decode step's token. */
+    (void)sink.wait(0);
 
     std::atomic<bool> woke{false};
     std::thread consumer([&] { woke.store(sink.wait(5000), std::memory_order_release); });

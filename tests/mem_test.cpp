@@ -3044,7 +3044,7 @@ TEST(a_kept_chain_hashes_only_the_blocks_past_what_it_covers) {
     CHECK_OK(f.kv.ensure(2, (int64_t)text.size()));
     std::vector<std::vector<int32_t>> bt;
     for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(2, g));
-    CHECK_OK(f.pc.insert(2, text, {}, bt, (int64_t)text.size(), "", -1, &chain));
+    CHECK_OK(f.pc.insert(2, text, {}, bt, (int64_t)text.size(), "", -1, false, &chain));
     CHECK_EQ(f.pc.stats().chain_blocks, 194ll);
     CHECK(chain.hs == chain_of(text));
 
